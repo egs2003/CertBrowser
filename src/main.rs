@@ -42,12 +42,14 @@ struct State {
     server: String,
     msg: String,
     sans_loading: bool,
+    cas: Vec<String>,
 }
 
 enum Msg {
     Batch(usize, Vec<Row>),
     Done(usize, Result<(), String>),
     Sans(Result<HashMap<i64, String>, String>),
+    Cas(Result<Vec<String>, String>),
 }
 
 struct RowsModel {
@@ -140,6 +142,28 @@ fn main() {
     ui.set_rows(ModelRc::from(model.clone()));
     sync(&ui, &st.borrow());
     let (tx, rx) = mpsc::channel::<Msg>();
+
+    let widths = Rc::new(VecModel::from(vec![80.0f32, 150.0, 200.0, 120.0, 120.0, 190.0, 250.0, 300.0]));
+    ui.set_widths(ModelRc::from(widths.clone()));
+    ui.on_resize(move |k, d| {
+        let k = k as usize;
+        widths.set_row_data(k, (widths.row_data(k).unwrap_or(100.0) + d).max(40.0));
+    });
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Cas(ca::list_cas()));
+        });
+    }
+    ui.on_ca_selected({
+        let (st, w) = (st.clone(), ui.as_weak());
+        move |i| {
+            let s = st.borrow();
+            let i = i.max(0) as usize;
+            let ca = if s.cas.len() > 1 { i.checked_sub(1).and_then(|j| s.cas.get(j)) } else { s.cas.get(i) };
+            w.upgrade().unwrap().set_server(ca.map_or("", |x| x.as_str()).into());
+        }
+    });
 
     ui.on_load({
         let (st, tx, w, model) = (st.clone(), tx.clone(), ui.as_weak(), model.clone());
@@ -324,6 +348,22 @@ fn main() {
                         refresh(&mut s);
                         drop(s);
                         model2.n.reset();
+                    }
+                }
+                Msg::Cas(res) => {
+                    if let Ok(v) = res {
+                        if !v.is_empty() {
+                            let mut items: Vec<SharedString> = Vec::new();
+                            if v.len() > 1 {
+                                items.push("Select CA…".into());
+                            } else {
+                                ui.set_server(v[0].as_str().into());
+                            }
+                            items.extend(v.iter().map(|x| SharedString::from(x.as_str())));
+                            ui.set_cas(ModelRc::from(Rc::new(VecModel::from(items))));
+                            ui.set_ca_index(0);
+                            s.cas = v;
+                        }
                     }
                 }
                 Msg::Sans(res) => {

@@ -1,4 +1,4 @@
-import { LineEdit, Button, ListView } from "std-widgets.slint";
+import { LineEdit, Button, ListView, ComboBox } from "std-widgets.slint";
 
 export struct RowData { c0: string, c1: string, c2: string, c3: string, c4: string, c5: string, c6: string, c7: string }
 
@@ -12,7 +12,6 @@ global Theme {
     out property <color> muted: #6b7280;
     out property <color> accent: #2563eb;
     out property <color> hover: #e8eefc;
-    out property <[length]> widths: [80px, 150px, 170px, 120px, 120px, 190px, 250px, 300px];
 }
 
 component Cell inherits Text {
@@ -27,14 +26,26 @@ component HeaderCell inherits Rectangle {
     in property <bool> active;
     in property <bool> asc;
     callback clicked;
-    TouchArea { clicked => { root.clicked(); } }
+    callback resize(length);
+    TouchArea { x: 0; width: parent.width - 8px; clicked => { root.clicked(); } }
     Text {
+        x: 0;
+        width: parent.width - 10px;
         text: root.label + (root.active ? (root.asc ? "  ▲" : "  ▼") : "");
         font-size: 12px;
         font-weight: 700;
         color: root.active ? Theme.accent : Theme.muted;
         vertical-alignment: center;
         overflow: elide;
+    }
+    Rectangle {
+        x: parent.width - 8px;
+        width: 8px;
+        Rectangle { x: 3px; width: 2px; background: grip.has-hover || grip.pressed ? Theme.accent : Theme.border; }
+        grip := TouchArea {
+            mouse-cursor: MouseCursor.col-resize;
+            moved => { root.resize(self.mouse-x - self.pressed-x); }
+        }
     }
 }
 
@@ -73,19 +84,20 @@ component Field inherits VerticalLayout {
 component CertRow inherits Rectangle {
     in property <RowData> d;
     in property <int> idx;
+    in property <[length]> widths;
     height: 28px;
     background: mod(root.idx, 2) == 0 ? Theme.surface : Theme.alt;
     HorizontalLayout {
         padding-left: 10px;
         spacing: 8px;
-        Cell { text: root.d.c0; width: Theme.widths[0]; }
-        Cell { text: root.d.c1; width: Theme.widths[1]; }
-        Cell { text: root.d.c2; width: Theme.widths[2]; }
-        Cell { text: root.d.c3; width: Theme.widths[3]; }
-        Cell { text: root.d.c4; width: Theme.widths[4]; }
-        Cell { text: root.d.c5; width: Theme.widths[5]; }
-        Cell { text: root.d.c6; width: Theme.widths[6]; }
-        Cell { text: root.d.c7; width: Theme.widths[7]; }
+        Cell { text: root.d.c0; width: root.widths[0]; }
+        Cell { text: root.d.c1; width: root.widths[1]; }
+        Cell { text: root.d.c2; width: root.widths[2]; }
+        Cell { text: root.d.c3; width: root.widths[3]; }
+        Cell { text: root.d.c4; width: root.widths[4]; }
+        Cell { text: root.d.c5; width: root.widths[5]; }
+        Cell { text: root.d.c6; width: root.widths[6]; }
+        Cell { text: root.d.c7; width: root.widths[7]; }
     }
 }
 
@@ -96,8 +108,12 @@ export component MainWindow inherits Window {
     min-width: 900px;
     min-height: 500px;
     background: Theme.bg;
+    icon: @image-url("../assets/icon.png");
 
     in-out property <string> server;
+    in property <[string]> cas;
+    in-out property <int> ca-index: 0;
+    in property <[length]> widths;
     in property <string> status;
     in property <string> count;
     in property <bool> busy;
@@ -109,6 +125,8 @@ export component MainWindow inherits Window {
     in property <[RowData]> rows;
 
     callback load(string);
+    callback ca-selected(int);
+    callback resize(int, length);
     callback set-tab(int);
     callback sort(int);
     callback export-csv();
@@ -126,12 +144,17 @@ export component MainWindow inherits Window {
         HorizontalLayout {
             spacing: 12px;
             Text { text: "CertBrowser"; font-size: 22px; font-weight: 800; color: Theme.text; vertical-alignment: center; }
-            srv := LineEdit {
+            if root.cas.length > 0: ComboBox {
+                model: root.cas;
+                current-index <=> root.ca-index;
+                selected(v) => { root.ca-selected(self.current-index); }
+            }
+            if root.cas.length == 0: LineEdit {
                 text <=> root.server;
                 placeholder-text: "CA server\\CA name, e.g. ca01.corp.local\\Corp-Issuing-CA";
                 accepted(t) => { root.load(t); }
             }
-            Button { text: "Load"; primary: true; enabled: !root.busy; clicked => { root.load(srv.text); } }
+            Button { text: "Load"; primary: true; enabled: !root.busy; clicked => { root.load(root.server); } }
             Button { text: "Export CSV"; clicked => { root.export-csv(); } }
         }
 
@@ -183,16 +206,17 @@ export component MainWindow inherits Window {
                         padding-left: 10px;
                         spacing: 8px;
                         for h[k] in root.headers: HeaderCell {
-                            width: Theme.widths[k];
+                            width: root.widths[k];
                             label: h;
                             active: root.sort-col == k;
                             asc: root.sort-asc;
                             clicked => { root.sort(k); }
+                            resize(d) => { root.resize(k, d); }
                         }
                     }
                 }
                 ListView {
-                    for d[i] in root.rows: CertRow { d: d; idx: i; }
+                    for d[i] in root.rows: CertRow { d: d; idx: i; widths: root.widths; }
                 }
             }
         }

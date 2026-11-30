@@ -96,6 +96,32 @@ fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+fn san_from_cert(der: &[u8]) -> String {
+    (|| {
+        let (_, c, _) = tlv(der)?;
+        let (_, mut r, _) = tlv(c)?;
+        while let Some((t, body, next)) = tlv(r) {
+            r = next;
+            if t != 0xa3 {
+                continue;
+            }
+            let (_, mut exts, _) = tlv(body)?;
+            while let Some((_, e, n)) = tlv(exts) {
+                exts = n;
+                let (t1, oid, rest) = tlv(e)?;
+                if t1 == 0x06 && oid == [0x55, 0x1d, 0x11] {
+                    let (t2, v2, after) = tlv(rest)?;
+                    let oct = if t2 == 0x01 { tlv(after)?.1 } else { v2 };
+                    return Some(parse_san(oct));
+                }
+            }
+        }
+        None
+    })()
+    .unwrap_or_default()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_san(der: &[u8]) -> String {
     let Some((0x30, mut rest, _)) = tlv(der) else { return String::new() };
     let mut out = Vec::new();
@@ -133,6 +159,7 @@ mod imp {
     use std::mem::{zeroed, ManuallyDrop};
     use windows::core::{BSTR, GUID};
     use windows::Win32::Security::Cryptography::Certificates::*;
+    use windows::Win32::Security::Cryptography::{CryptFindOIDInfo, CRYPT_OID_INFO_OID_KEY, CRYPT_TEMPLATE_OID_GROUP_ID};
     use windows::Win32::System::Com::*;
     use windows::Win32::System::Variant::*;
 
@@ -246,6 +273,49 @@ mod imp {
         unsafe { v.SetRestriction(CERT_VIEW_COLUMN_INDEX(col), CERT_VIEW_SEEK_OPERATOR_FLAGS(op), sort, &val).map_err(es) }
     }
 
+    fn com_init() -> Result<Com, String> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(es)? };
+        Ok(Com)
+    }
+
+    /// Resolves a template OID to "Name (OID)" via CryptoAPI (looks into AD); cached.
+    fn template_name(oid: &str, cache: &mut HashMap<String, String>) -> String {
+        if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return oid.to_string();
+        }
+        cache
+            .entry(oid.to_string())
+            .or_insert_with(|| unsafe {
+                let k = std::ffi::CString::new(oid).unwrap();
+                let p = CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, k.as_ptr() as *const _, CRYPT_TEMPLATE_OID_GROUP_ID);
+                if p.is_null() {
+                    return oid.to_string();
+                }
+                match (*p).pwszName.to_string() {
+                    Ok(n) if !n.is_empty() => format!("{n} ({oid})"),
+                    _ => oid.to_string(),
+                }
+            })
+            .clone()
+    }
+
+    /// Lists CAs registered in AD (ICertConfig), as "server\\CA name".
+    pub fn list_cas() -> Result<Vec<String>, String> {
+        let _com = com_init()?;
+        unsafe {
+            let c: ICertConfig = CoCreateInstance(&CCertConfig, None, CLSCTX_INPROC_SERVER).map_err(es)?;
+            let n = c.Reset(0).map_err(es)?;
+            let mut out = Vec::new();
+            for _ in 0..n {
+                if c.Next().map_err(es)? < 0 {
+                    break;
+                }
+                out.push(c.GetField(&BSTR::from("Config")).map_err(es)?.to_string());
+            }
+            Ok(out)
+        }
+    }
+
     pub fn load(server: &str, kind: Kind, mut sink: impl FnMut(Vec<Row>)) -> Result<(), String> {
         let (_com, v) = open(server)?;
         let spec: [(&[&str], Ty); 8] = match kind {
@@ -292,6 +362,7 @@ mod imp {
 
         let rows = unsafe { v.OpenView().map_err(es)? };
         let mut batch = Vec::with_capacity(2000);
+        let mut tcache = HashMap::new();
         while next_row(&rows)? >= 0 {
             let cv = unsafe { rows.EnumCertViewColumn().map_err(es)? };
             let mut r = Row::default();
@@ -300,7 +371,7 @@ mod imp {
                     break;
                 }
                 let x = val(&cv, 0);
-                let s = match (ty, x) {
+                let mut s = match (ty, x) {
                     (Ty::Int, Val::I(i)) => i.to_string(),
                     (Ty::Hres, Val::I(i)) => format!("0x{:08x}", i as u32),
                     (Ty::Disp, Val::I(30)) => "Failed".into(),
@@ -318,6 +389,9 @@ mod imp {
                     (Ty::Str, Val::S(s)) => s,
                     _ => String::new(),
                 };
+                if *slot == 2 {
+                    s = template_name(&s, &mut tcache);
+                }
                 r.c[*slot] = s;
             }
             r.id = r.c[0].parse().unwrap_or(0);
@@ -332,20 +406,19 @@ mod imp {
         Ok(())
     }
 
-    /// Scans the extension table for SAN extensions (OID 2.5.29.17). Slow on big CAs.
+    /// Reads every issued certificate and extracts its SAN extension. Slow on big CAs.
     pub fn load_sans(server: &str) -> Result<HashMap<i64, String>, String> {
         let (_com, v) = open(server)?;
-        unsafe { v.SetTable(CVRC_TABLE(0x30000)).map_err(es)? }; // CVRC_TABLE_EXTENSIONS
-        let id = idx(&v, &["ExtensionRequestId", "ExtensionRequestID", "RequestID"]).ok_or("Extension request id column not found")?;
-        let name = idx(&v, &["ExtensionName"]).ok_or("ExtensionName column not found")?;
-        let raw = idx(&v, &["ExtensionRawValue"]).ok_or("ExtensionRawValue column not found")?;
+        let id = idx(&v, &["RequestID"]).ok_or("RequestID column not found")?;
+        let raw = idx(&v, &["RawCertificate"]).ok_or("RawCertificate column not found")?;
+        let disp = idx(&v, &["Request.Disposition", "Disposition"]).ok_or("Disposition column not found")?;
         unsafe {
             v.SetResultColumnCount(2).map_err(es)?;
             v.SetResultColumn(id).map_err(es)?;
             v.SetResultColumn(raw).map_err(es)?;
         }
-        restrict(&v, name, SEEK_EQ, 0, vs("2.5.29.17"))?;
-        let rows = unsafe { v.OpenView().map_err(es)? };
+        restrict(&v, disp, SEEK_EQ, 0, vi(20)).map_err(|e| format!("restriction: {e}"))?;
+        let rows = unsafe { v.OpenView().map_err(|e| format!("open view: {}", es(e)))? };
         let mut map = HashMap::new();
         while next_row(&rows)? >= 0 {
             let cv = unsafe { rows.EnumCertViewColumn().map_err(es)? };
@@ -354,7 +427,10 @@ mod imp {
             next_col(&cv)?;
             // 1 = CV_OUT_BASE64 (no header)
             if let Val::S(b) = val(&cv, 1) {
-                map.insert(rid as i64, parse_san(&b64(&b)));
+                let san = san_from_cert(&b64(&b));
+                if !san.is_empty() {
+                    map.insert(rid as i64, san);
+                }
             }
         }
         Ok(map)
@@ -362,10 +438,14 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{load, load_sans};
+pub use imp::{list_cas, load, load_sans};
 
 #[cfg(not(windows))]
 pub fn load(_: &str, _: Kind, _: impl FnMut(Vec<Row>)) -> Result<(), String> {
+    Err("Windows only".into())
+}
+#[cfg(not(windows))]
+pub fn list_cas() -> Result<Vec<String>, String> {
     Err("Windows only".into())
 }
 #[cfg(not(windows))]

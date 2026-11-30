@@ -130,9 +130,11 @@ fn parse_san(der: &[u8]) -> String {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use windows::core::{BSTR, GUID, VARIANT};
-    use windows::Win32::Security::Cryptography::Certificates::ICertView2;
+    use std::mem::{zeroed, ManuallyDrop};
+    use windows::core::{BSTR, GUID};
+    use windows::Win32::Security::Cryptography::Certificates::*;
     use windows::Win32::System::Com::*;
+    use windows::Win32::System::Variant::*;
 
     // CLSID of CertView (certview.h)
     const CLSID_CERTVIEW: GUID = GUID::from_u128(0xa12d0f7a_1e84_11d1_9bd6_00c04fb683fa);
@@ -140,7 +142,6 @@ mod imp {
     const SEEK_LE: i32 = 4;
     const SEEK_GE: i32 = 8;
     const SORT_DESC: i32 = 2;
-    const TABLE_EXTENSIONS: i32 = 0x30000;
 
     #[derive(Clone, Copy)]
     enum Ty {
@@ -149,6 +150,13 @@ mod imp {
         Str,
         Hres,
         Disp,
+    }
+
+    enum Val {
+        N,
+        I(i32),
+        F(f64),
+        S(String),
     }
 
     struct Com;
@@ -162,6 +170,61 @@ mod imp {
         e.to_string()
     }
 
+    fn vi(x: i32) -> VARIANT {
+        unsafe {
+            let mut v: VARIANT = zeroed();
+            v.Anonymous.Anonymous.vt = VT_I4;
+            v.Anonymous.Anonymous.Anonymous.lVal = x;
+            v
+        }
+    }
+
+    fn vs(s: &str) -> VARIANT {
+        unsafe {
+            let mut v: VARIANT = zeroed();
+            v.Anonymous.Anonymous.vt = VT_BSTR;
+            v.Anonymous.Anonymous.Anonymous.bstrVal = ManuallyDrop::new(BSTR::from(s)); // freed at process end
+            v
+        }
+    }
+
+    fn val(cv: &IEnumCERTVIEWCOLUMN, flags: i32) -> Val {
+        unsafe {
+            let mut v: VARIANT = zeroed();
+            if cv.GetValue(flags, &mut v).is_err() {
+                return Val::N;
+            }
+            let a = &v.Anonymous.Anonymous;
+            let r = if a.vt == VT_I4 || a.vt == VT_UI4 {
+                Val::I(a.Anonymous.lVal)
+            } else if a.vt == VT_I2 {
+                Val::I(a.Anonymous.iVal as i32)
+            } else if a.vt == VT_DATE {
+                Val::F(a.Anonymous.date)
+            } else if a.vt == VT_R8 {
+                Val::F(a.Anonymous.dblVal)
+            } else if a.vt == VT_BSTR {
+                Val::S((*a.Anonymous.bstrVal).to_string())
+            } else {
+                Val::N
+            };
+            let _ = VariantClear(&mut v);
+            r
+        }
+    }
+
+    fn next_row(r: &IEnumCERTVIEWROW) -> Result<i32, String> {
+        let mut i = -1;
+        unsafe { r.Next(&mut i).map_err(es)? };
+        Ok(i)
+    }
+
+    fn next_col(c: &IEnumCERTVIEWCOLUMN) -> Result<i32, String> {
+        let mut i = -1;
+        unsafe { c.Next(&mut i).map_err(es)? };
+        Ok(i)
+    }
+
     fn open(server: &str) -> Result<(Com, ICertView2), String> {
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(es)?;
@@ -173,7 +236,10 @@ mod imp {
     }
 
     fn idx(v: &ICertView2, names: &[&str]) -> Option<i32> {
-        names.iter().find_map(|n| unsafe { v.GetColumnIndex(0, &BSTR::from(*n)).ok() })
+        names.iter().find_map(|n| unsafe {
+            let mut i = 0;
+            v.GetColumnIndex(CVRC_COLUMN(0), &BSTR::from(*n), &mut i).ok().map(|_| i)
+        })
     }
 
     fn restrict(v: &ICertView2, col: i32, op: i32, sort: i32, val: VARIANT) -> Result<(), String> {
@@ -216,56 +282,43 @@ mod imp {
         let disp = idx(&v, &["Request.Disposition", "Disposition"]).ok_or("Disposition column not found")?;
         match kind {
             // 20 = issued; 30 = failed, 31 = denied
-            Kind::Issued => restrict(&v, disp, SEEK_EQ, 0, VARIANT::from(20i32))?,
+            Kind::Issued => restrict(&v, disp, SEEK_EQ, 0, vi(20))?,
             Kind::Failed => {
-                restrict(&v, disp, SEEK_GE, 0, VARIANT::from(30i32))?;
-                restrict(&v, disp, SEEK_LE, 0, VARIANT::from(31i32))?;
+                restrict(&v, disp, SEEK_GE, 0, vi(30))?;
+                restrict(&v, disp, SEEK_LE, 0, vi(31))?;
             }
         }
-        restrict(&v, rid, 0, SORT_DESC, VARIANT::default())?;
+        restrict(&v, rid, 0, SORT_DESC, unsafe { zeroed() })?;
 
         let rows = unsafe { v.OpenView().map_err(es)? };
         let mut batch = Vec::with_capacity(2000);
-        loop {
-            if unsafe { rows.Next().map_err(es)? } < 0 {
-                break;
-            }
+        while next_row(&rows)? >= 0 {
             let cv = unsafe { rows.EnumCertViewColumn().map_err(es)? };
             let mut r = Row::default();
             for (_, slot, ty) in &cols {
-                unsafe {
-                    if cv.Next().map_err(es)? < 0 {
-                        break;
-                    }
-                    let Ok(val) = cv.GetValue(0) else { continue };
-                    let s = match ty {
-                        Ty::Int => i32::try_from(&val).map(|x| x.to_string()).unwrap_or_default(),
-                        Ty::Hres => i32::try_from(&val).map(|x| format!("0x{:08x}", x as u32)).unwrap_or_default(),
-                        Ty::Disp => match i32::try_from(&val) {
-                            Ok(30) => "Failed".into(),
-                            Ok(31) => "Denied".into(),
-                            Ok(x) => x.to_string(),
-                            Err(_) => String::new(),
-                        },
-                        Ty::Date => {
-                            let d = f64::try_from(&val).unwrap_or(0.0);
-                            match slot {
-                                3 => r.d3 = d,
-                                _ => r.d4 = d,
-                            }
-                            ole_str(d)
-                        }
-                        Ty::Str => {
-                            let s = BSTR::try_from(&val).map(|b| b.to_string()).unwrap_or_default();
-                            if *slot == 6 && kind == Kind::Issued {
-                                s.split_whitespace().collect()
-                            } else {
-                                s
-                            }
-                        }
-                    };
-                    r.c[*slot] = s;
+                if next_col(&cv)? < 0 {
+                    break;
                 }
+                let x = val(&cv, 0);
+                let s = match (ty, x) {
+                    (Ty::Int, Val::I(i)) => i.to_string(),
+                    (Ty::Hres, Val::I(i)) => format!("0x{:08x}", i as u32),
+                    (Ty::Disp, Val::I(30)) => "Failed".into(),
+                    (Ty::Disp, Val::I(31)) => "Denied".into(),
+                    (Ty::Disp, Val::I(i)) => i.to_string(),
+                    (Ty::Date, Val::F(d)) => {
+                        if *slot == 3 {
+                            r.d3 = d;
+                        } else {
+                            r.d4 = d;
+                        }
+                        ole_str(d)
+                    }
+                    (Ty::Str, Val::S(s)) if *slot == 6 && kind == Kind::Issued => s.split_whitespace().collect(),
+                    (Ty::Str, Val::S(s)) => s,
+                    _ => String::new(),
+                };
+                r.c[*slot] = s;
             }
             r.id = r.c[0].parse().unwrap_or(0);
             batch.push(r);
@@ -282,7 +335,7 @@ mod imp {
     /// Scans the extension table for SAN extensions (OID 2.5.29.17). Slow on big CAs.
     pub fn load_sans(server: &str) -> Result<HashMap<i64, String>, String> {
         let (_com, v) = open(server)?;
-        unsafe { v.SetTable(TABLE_EXTENSIONS).map_err(es)? };
+        unsafe { v.SetTable(CVRC_TABLE(0x30000)).map_err(es)? }; // CVRC_TABLE_EXTENSIONS
         let id = idx(&v, &["ExtensionRequestId", "ExtensionRequestID", "RequestID"]).ok_or("Extension request id column not found")?;
         let name = idx(&v, &["ExtensionName"]).ok_or("ExtensionName column not found")?;
         let raw = idx(&v, &["ExtensionRawValue"]).ok_or("ExtensionRawValue column not found")?;
@@ -291,21 +344,17 @@ mod imp {
             v.SetResultColumn(id).map_err(es)?;
             v.SetResultColumn(raw).map_err(es)?;
         }
-        restrict(&v, name, SEEK_EQ, 0, VARIANT::from(BSTR::from("2.5.29.17")))?;
+        restrict(&v, name, SEEK_EQ, 0, vs("2.5.29.17"))?;
         let rows = unsafe { v.OpenView().map_err(es)? };
         let mut map = HashMap::new();
-        loop {
-            if unsafe { rows.Next().map_err(es)? } < 0 {
-                break;
-            }
-            unsafe {
-                let cv = rows.EnumCertViewColumn().map_err(es)?;
-                cv.Next().map_err(es)?;
-                let rid = i32::try_from(&cv.GetValue(0).map_err(es)?).unwrap_or(0) as i64;
-                cv.Next().map_err(es)?;
-                // 1 = CV_OUT_BASE64 (no header)
-                let b = BSTR::try_from(&cv.GetValue(1).map_err(es)?).map(|b| b.to_string()).unwrap_or_default();
-                map.insert(rid, parse_san(&b64(&b)));
+        while next_row(&rows)? >= 0 {
+            let cv = unsafe { rows.EnumCertViewColumn().map_err(es)? };
+            next_col(&cv)?;
+            let Val::I(rid) = val(&cv, 0) else { continue };
+            next_col(&cv)?;
+            // 1 = CV_OUT_BASE64 (no header)
+            if let Val::S(b) = val(&cv, 1) {
+                map.insert(rid as i64, parse_san(&b64(&b)));
             }
         }
         Ok(map)

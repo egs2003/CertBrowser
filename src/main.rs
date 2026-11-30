@@ -236,11 +236,14 @@ fn main() {
             let k = k as usize;
             let s = st.borrow();
             let store = &s.stores[s.tab];
-            let mut m = HEADERS[s.tab][k].chars().count() + 5;
+            let mut m = 0;
             for &i in &store.view {
                 m = m.max(store.rows[i].c[k].chars().count());
             }
-            widths.set_row_data(k, (m as f32 * 6.6 + 30.0).clamp(50.0, 800.0));
+            // cells: ~6.6 px/char; header: bold text + sort arrow + filter button + resize grip
+            let cells = m as f32 * 6.6 + 30.0;
+            let head = HEADERS[s.tab][k].chars().count() as f32 * 7.6 + 70.0;
+            widths.set_row_data(k, cells.max(head).clamp(50.0, 800.0));
         }
     });
 

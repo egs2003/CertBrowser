@@ -1,6 +1,6 @@
 import { LineEdit, Button, ListView, ComboBox, ScrollView, CheckBox, ProgressIndicator } from "std-widgets.slint";
 
-export struct RowData { c0: string, c1: string, c2: string, c3: string, c4: string, c5: string, c6: string, c7: string, c8: string, c9: string }
+export struct RowData { c0: string, c1: string, c2: string, c3: string, c4: string, c5: string, c6: string, c7: string, c8: string }
 export struct ValRow { text: string, count: int, checked: bool }
 
 global Theme {
@@ -138,7 +138,6 @@ component CertRow inherits Rectangle {
         Cell { text: root.d.c6; width: root.widths[6]; }
         Cell { text: root.d.c7; width: root.widths[7]; }
         Cell { text: root.d.c8; width: root.widths[8]; }
-        Cell { text: root.d.c9; width: root.widths[9]; }
     }
     TouchArea {
         clicked => { root.clicked(); }
@@ -218,12 +217,12 @@ export component MainWindow inherits Window {
     callback fp-select-shown();
     callback fp-clear();
 
-    property <length> total: root.widths[0] + root.widths[1] + root.widths[2] + root.widths[3] + root.widths[4] + root.widths[5] + root.widths[6] + root.widths[7] + root.widths[8] + root.widths[9] + 130px;
+    property <length> total: root.widths[0] + root.widths[1] + root.widths[2] + root.widths[3] + root.widths[4] + root.widths[5] + root.widths[6] + root.widths[7] + root.widths[8] + 130px;
 
     pure function col-x(k: int) -> length {
         return 26px + sv.viewport-x + (k > 0 ? root.widths[0] : 0px) + (k > 1 ? root.widths[1] : 0px) + (k > 2 ? root.widths[2] : 0px)
             + (k > 3 ? root.widths[3] : 0px) + (k > 4 ? root.widths[4] : 0px) + (k > 5 ? root.widths[5] : 0px)
-            + (k > 6 ? root.widths[6] : 0px) + (k > 7 ? root.widths[7] : 0px) + (k > 8 ? root.widths[8] : 0px) + 8px * k;
+            + (k > 6 ? root.widths[6] : 0px) + (k > 7 ? root.widths[7] : 0px) + 8px * k;
     }
 
     function emit-filters() {

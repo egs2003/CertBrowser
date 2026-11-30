@@ -12,10 +12,10 @@ pub enum Kind {
 #[derive(Default)]
 pub struct Row {
     pub id: i64,
-    pub c: [String; 10],
+    pub c: [String; 9],
     pub d3: f64,
     pub d4: f64,
-    pub san: bool, // SAN (c[8]) already known from the certificate
+    pub san: bool, // SAN (c[7]) already known from the certificate
 }
 
 pub fn parse_date(s: &str) -> Option<f64> {
@@ -348,18 +348,20 @@ mod imp {
 
     pub fn load(server: &str, kind: Kind, limit: usize, mut sink: impl FnMut(Vec<Row>)) -> Result<(), String> {
         let (_com, v) = open(server)?;
-        let spec: [(&[&str], Ty); 13] = match kind {
+        // slots 0..9 are the visible columns; 9.. are hidden helpers for "Issued To"
+        let spec: [(&[&str], Ty); 14] = match kind {
             Kind::Issued => [
                 (&["RequestID"], Ty::Int),
                 (&["Request.RequesterName"], Ty::Str),
                 (&["CertificateTemplate"], Ty::Str),
                 (&["NotBefore"], Ty::Date),
                 (&["NotAfter"], Ty::Date),
+                (&[], Ty::Str), // Issued To (derived)
+                (&["CertificateHash"], Ty::Str),
+                (&[], Ty::Str), // SANs (filled on demand)
+                (&[], Ty::Str),
                 (&["CommonName"], Ty::Str),
                 (&["DistinguishedName"], Ty::Str),
-                (&["CertificateHash"], Ty::Str),
-                (&[], Ty::Str),
-                (&[], Ty::Str),
                 (&["OrgUnit"], Ty::Str),
                 (&["Organization"], Ty::Str),
                 (&["RawCertificate"], Ty::Str), // read lazily, only for rows without any subject name
@@ -370,14 +372,15 @@ mod imp {
                 (&["CertificateTemplate"], Ty::Str),
                 (&["NotBefore"], Ty::Date),
                 (&["NotAfter"], Ty::Date),
-                (&["CommonName"], Ty::Str),
-                (&["DistinguishedName"], Ty::Str),
+                (&[], Ty::Str),
                 (&["CertificateHash"], Ty::Str),
                 (&["Request.RevokedWhen"], Ty::Date),
                 (&["Request.RevokedReason"], Ty::Reason),
+                (&["CommonName"], Ty::Str),
+                (&["DistinguishedName"], Ty::Str),
                 (&["OrgUnit"], Ty::Str),
                 (&["Organization"], Ty::Str),
-                (&["RawCertificate"], Ty::Str), // read lazily, only for rows without any subject name
+                (&["RawCertificate"], Ty::Str),
             ],
         };
         let cols: Vec<(i32, usize, Ty)> =
@@ -404,9 +407,9 @@ mod imp {
         while next_row(&rows)? >= 0 {
             let cv = unsafe { rows.EnumCertViewColumn().map_err(es)? };
             let mut r = Row::default();
-            let mut t: [String; 12] = Default::default();
+            let mut t: [String; 14] = Default::default();
             for (_, slot, ty) in &cols {
-                if *slot == 12 {
+                if *slot == 13 {
                     continue;
                 }
                 if next_col(&cv)? < 0 {
@@ -424,7 +427,7 @@ mod imp {
                         }
                         ole_str(d)
                     }
-                    (Ty::Str, Val::S(s)) if *slot == 7 => s.split_whitespace().collect(),
+                    (Ty::Str, Val::S(s)) if *slot == 6 => s.split_whitespace().collect(),
                     (Ty::Str, Val::S(s)) => s,
                     _ => String::new(),
                 };
@@ -434,8 +437,8 @@ mod imp {
                 t[*slot] = s;
             }
             // "Issued To" like the Windows certificate dialog: CN, else OU, else O, else full DN
-            let mut issued_to = [5, 10, 11, 6].iter().map(|&i| t[i].clone()).find(|x| !x.is_empty()).unwrap_or_default();
-            if issued_to.is_empty() && cols.iter().any(|c| c.1 == 12) {
+            let mut issued_to = [9, 11, 12, 10].iter().map(|&i| t[i].clone()).find(|x| !x.is_empty()).unwrap_or_default();
+            if issued_to.is_empty() && cols.iter().any(|c| c.1 == 13) {
                 // empty subject (e.g. domain controller certs): Windows shows the SAN DNS name
                 if next_col(&cv)? >= 0 {
                     if let Val::S(b) = val(&cv, 1) {
@@ -443,17 +446,17 @@ mod imp {
                         if !san.is_empty() {
                             issued_to = first_name(&san);
                             if kind == Kind::Issued {
-                                t[8] = san;
+                                t[7] = san;
                                 r.san = true;
                             }
                         }
                     }
                 }
             }
-            for i in 0..10 {
+            for i in 0..9 {
                 r.c[i] = std::mem::take(&mut t[i]);
             }
-            r.c[6] = issued_to;
+            r.c[5] = issued_to;
             r.id = r.c[0].parse().unwrap_or(0);
             batch.push(r);
             if batch.len() >= 2000 {

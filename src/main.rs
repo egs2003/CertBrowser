@@ -14,10 +14,10 @@ use std::{
 
 slint::include_modules!();
 
-const NC: usize = 10;
+const NC: usize = 9;
 const HEADERS: [&[&str]; 2] = [
-    &["Request ID", "Requester", "Template", "Valid from", "Valid until", "Common Name", "Issued To", "Hash", "SANs"],
-    &["Request ID", "Requester", "Template", "Valid from", "Valid until", "Common Name", "Issued To", "Hash", "Revoked on", "Reason"],
+    &["Request ID", "Requester", "Template", "Valid from", "Valid until", "Issued To", "Hash", "SANs"],
+    &["Request ID", "Requester", "Template", "Valid from", "Valid until", "Issued To", "Hash", "Revoked on", "Reason"],
 ];
 
 #[derive(Default)]
@@ -111,7 +111,7 @@ impl Model for RowsModel {
         let st = &s.stores[s.tab];
         let r = &st.rows[*st.view.get(i)?];
         let g = |k: usize| SharedString::from(r.c[k].as_str());
-        Some(RowData { c0: g(0), c1: g(1), c2: g(2), c3: g(3), c4: g(4), c5: g(5), c6: g(6), c7: g(7), c8: g(8), c9: g(9) })
+        Some(RowData { c0: g(0), c1: g(1), c2: g(2), c3: g(3), c4: g(4), c5: g(5), c6: g(6), c7: g(7), c8: g(8) })
     }
     fn model_tracker(&self) -> &dyn ModelTracker {
         &self.n
@@ -250,7 +250,7 @@ fn main() {
     let (tx, rx) = mpsc::channel::<Msg>();
 
     // ---- column widths ----
-    let widths = Rc::new(VecModel::from(vec![80.0f32, 150.0, 190.0, 120.0, 120.0, 190.0, 260.0, 250.0, 300.0, 0.0]));
+    let widths = Rc::new(VecModel::from(vec![80.0f32, 150.0, 190.0, 120.0, 120.0, 260.0, 250.0, 300.0, 0.0]));
     ui.set_widths(ModelRc::from(widths.clone()));
     ui.on_resize({
         let widths = widths.clone();
@@ -426,10 +426,10 @@ fn main() {
                 }
                 s.tab = t as usize;
                 s.fp = None;
-                // columns 8/9 differ between the tabs (SANs vs. revoked on / reason)
-                let (w8, w9) = if s.tab == 0 { (300.0, 0.0) } else { (130.0, 170.0) };
+                // columns 7/8 differ between the tabs (SANs vs. revoked on / reason)
+                let (w7, w8) = if s.tab == 0 { (300.0, 0.0) } else { (130.0, 170.0) };
+                widths.set_row_data(7, w7);
                 widths.set_row_data(8, w8);
-                widths.set_row_data(9, w9);
             }
             ui.set_fp_col(-1);
             reapply(&ui, &st, &model);
@@ -734,7 +734,7 @@ fn main() {
                             let map = std::mem::take(&mut s.san_map);
                             for r in s.stores[0].rows.iter_mut() {
                                 if let Some(x) = map.get(&r.id) {
-                                    r.c[8] = x.clone();
+                                    r.c[7] = x.clone();
                                 }
                             }
                             let found = map.values().filter(|x| !x.is_empty()).count();

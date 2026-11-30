@@ -109,15 +109,19 @@ component CertRow inherits Rectangle {
     in property <RowData> d;
     in property <int> idx;
     in property <bool> selected;
+    in property <bool> revoked-tab;
     in property <[length]> widths;
     callback clicked;
     callback activated;
     callback open-cert;
     height: 28px;
     background: root.selected ? Theme.hover : (mod(root.idx, 2) == 0 ? Theme.surface : Theme.alt);
-    TouchArea {
-        clicked => { root.clicked(); }
-        double-clicked => { root.activated(); }
+    ctx := ContextMenuArea {
+        Menu {
+            MenuItem { title: "Open certificate"; activated => { root.open-cert(); } }
+            if !root.revoked-tab: MenuSeparator { }
+            if !root.revoked-tab: MenuItem { title: "Revoke certificate… (coming soon)"; enabled: false; }
+        }
     }
     HorizontalLayout {
         padding-left: 10px;
@@ -133,11 +137,14 @@ component CertRow inherits Rectangle {
         Cell { text: root.d.c8; width: root.widths[8]; }
         Cell { text: root.d.c9; width: root.widths[9]; }
     }
-    ContextMenuArea {
-        Menu {
-            MenuItem { title: "Open certificate"; activated => { root.open-cert(); } }
-            MenuSeparator { }
-            MenuItem { title: "Revoke certificate… (coming soon)"; enabled: false; }
+    TouchArea {
+        clicked => { root.clicked(); }
+        double-clicked => { root.activated(); }
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                root.clicked();
+                ctx.show({ x: self.mouse-x, y: self.mouse-y });
+            }
         }
     }
 }
@@ -301,6 +308,7 @@ export component MainWindow inherits Window {
                             idx: i;
                             widths: root.widths;
                             selected: root.sel-row == i;
+                            revoked-tab: root.tab == 1;
                             clicked => { root.sel-row = i; }
                             activated => { root.open-cert(i); }
                             open-cert => { root.sel-row = i; root.open-cert(i); }

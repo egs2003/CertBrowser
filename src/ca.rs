@@ -134,7 +134,7 @@ fn parse_san(der: &[u8]) -> String {
         rest = next;
         let txt = || String::from_utf8_lossy(c).into_owned();
         match tag {
-            0x82 => out.push(txt()),
+            0x82 => out.push(format!("DNS:{}", txt())),
             0x81 => out.push(format!("Email:{}", txt())),
             0x86 => out.push(format!("URI:{}", txt())),
             0x87 if c.len() == 4 => out.push(format!("IP:{}.{}.{}.{}", c[0], c[1], c[2], c[3])),

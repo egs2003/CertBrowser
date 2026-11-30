@@ -141,16 +141,18 @@ component CertRow inherits Rectangle {
         clicked => { root.clicked(); }
         double-clicked => { root.activated(); }
         pointer-event(e) => {
-            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+            if (e.kind == PointerEventKind.down) {
                 root.clicked();
-                ctx.show({ x: self.mouse-x, y: self.mouse-y });
+                if (e.button == PointerEventButton.right) {
+                    ctx.show({ x: self.mouse-x, y: self.mouse-y });
+                }
             }
         }
     }
 }
 
 export component MainWindow inherits Window {
-    title: "CertBrowser";
+    title: "CertBrowser " + root.build;
     preferred-width: 1400px;
     preferred-height: 820px;
     min-width: 900px;
@@ -158,6 +160,7 @@ export component MainWindow inherits Window {
     background: Theme.bg;
     icon: @image-url("../assets/icon.png");
 
+    in property <string> build;
     in-out property <string> server;
     in-out property <string> limit: "20000";
     in property <[string]> cas;

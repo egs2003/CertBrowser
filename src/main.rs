@@ -241,6 +241,7 @@ fn csv(c: &str) -> String {
 
 fn main() {
     let ui = MainWindow::new().unwrap();
+    ui.set_build(env!("BUILD_ID").into());
     let st = Rc::new(RefCell::new(State { sort: (0, false), progress: -1.0, ..Default::default() }));
     let model = Rc::new(RowsModel { st: st.clone(), n: ModelNotify::default() });
     ui.set_rows(ModelRc::from(model.clone()));

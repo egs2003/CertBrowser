@@ -22,8 +22,16 @@ jobs:
         with:
           name: certbrowser-windows-x64
           path: target/release/certbrowser.exe
-      - name: Release
+      - name: Release (tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          files: target/release/certbrowser.exe
+      - name: Release (latest build)
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          prerelease: true
           files: target/release/certbrowser.exe

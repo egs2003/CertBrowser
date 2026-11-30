@@ -15,6 +15,7 @@ pub struct Row {
     pub c: [String; 10],
     pub d3: f64,
     pub d4: f64,
+    pub san: bool, // SAN (c[8]) already known from the certificate
 }
 
 pub fn parse_date(s: &str) -> Option<f64> {
@@ -98,6 +99,14 @@ fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
         (v, 2 + n)
     };
     Some((t, b.get(off..off + len)?, &b[off + len..]))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn first_name(san: &str) -> String {
+    let mut it = san.split(", ");
+    let first = it.next().unwrap_or("");
+    let dns = san.split(", ").find_map(|x| x.strip_prefix("DNS:"));
+    dns.unwrap_or(first).to_string()
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -339,7 +348,7 @@ mod imp {
 
     pub fn load(server: &str, kind: Kind, limit: usize, mut sink: impl FnMut(Vec<Row>)) -> Result<(), String> {
         let (_com, v) = open(server)?;
-        let spec: [(&[&str], Ty); 12] = match kind {
+        let spec: [(&[&str], Ty); 13] = match kind {
             Kind::Issued => [
                 (&["RequestID"], Ty::Int),
                 (&["Request.RequesterName"], Ty::Str),
@@ -353,6 +362,7 @@ mod imp {
                 (&[], Ty::Str),
                 (&["OrgUnit"], Ty::Str),
                 (&["Organization"], Ty::Str),
+                (&["RawCertificate"], Ty::Str), // read lazily, only for rows without any subject name
             ],
             Kind::Revoked => [
                 (&["RequestID"], Ty::Int),
@@ -367,6 +377,7 @@ mod imp {
                 (&["Request.RevokedReason"], Ty::Reason),
                 (&["OrgUnit"], Ty::Str),
                 (&["Organization"], Ty::Str),
+                (&["RawCertificate"], Ty::Str), // read lazily, only for rows without any subject name
             ],
         };
         let cols: Vec<(i32, usize, Ty)> =
@@ -395,6 +406,9 @@ mod imp {
             let mut r = Row::default();
             let mut t: [String; 12] = Default::default();
             for (_, slot, ty) in &cols {
+                if *slot == 12 {
+                    continue;
+                }
                 if next_col(&cv)? < 0 {
                     break;
                 }
@@ -420,7 +434,22 @@ mod imp {
                 t[*slot] = s;
             }
             // "Issued To" like the Windows certificate dialog: CN, else OU, else O, else full DN
-            let issued_to = [5, 10, 11, 6].iter().map(|&i| t[i].clone()).find(|x| !x.is_empty()).unwrap_or_default();
+            let mut issued_to = [5, 10, 11, 6].iter().map(|&i| t[i].clone()).find(|x| !x.is_empty()).unwrap_or_default();
+            if issued_to.is_empty() && cols.iter().any(|c| c.1 == 12) {
+                // empty subject (e.g. domain controller certs): Windows shows the SAN DNS name
+                if next_col(&cv)? >= 0 {
+                    if let Val::S(b) = val(&cv, 1) {
+                        let san = san_from_cert(&b64(&b));
+                        if !san.is_empty() {
+                            issued_to = first_name(&san);
+                            if kind == Kind::Issued {
+                                t[8] = san;
+                                r.san = true;
+                            }
+                        }
+                    }
+                }
+            }
             for i in 0..10 {
                 r.c[i] = std::mem::take(&mut t[i]);
             }

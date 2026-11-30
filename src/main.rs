@@ -653,6 +653,10 @@ fn main() {
             let el = s.started.map(|t| t.elapsed()).unwrap_or_default();
             match m {
                 Msg::Batch(t, rows) => {
+                    if t == 0 {
+                        let known: Vec<i64> = rows.iter().filter(|r| r.san).map(|r| r.id).collect();
+                        s.san_loaded.extend(known);
+                    }
                     let (f, tab) = (s.filter.clone(), s.tab);
                     let cf = s.colf[t].clone();
                     let default_sort = s.sort == (0, false);

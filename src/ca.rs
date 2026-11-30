@@ -134,7 +134,7 @@ fn parse_san(der: &[u8]) -> String {
         rest = next;
         let txt = || String::from_utf8_lossy(c).into_owned();
         match tag {
-            0x82 => out.push(format!("DNS:{}", txt())),
+            0x82 => out.push(txt()),
             0x81 => out.push(format!("Email:{}", txt())),
             0x86 => out.push(format!("URI:{}", txt())),
             0x87 if c.len() == 4 => out.push(format!("IP:{}.{}.{}.{}", c[0], c[1], c[2], c[3])),
@@ -339,7 +339,7 @@ mod imp {
 
     pub fn load(server: &str, kind: Kind, limit: usize, mut sink: impl FnMut(Vec<Row>)) -> Result<(), String> {
         let (_com, v) = open(server)?;
-        let spec: [(&[&str], Ty); 10] = match kind {
+        let spec: [(&[&str], Ty); 12] = match kind {
             Kind::Issued => [
                 (&["RequestID"], Ty::Int),
                 (&["Request.RequesterName"], Ty::Str),
@@ -351,6 +351,8 @@ mod imp {
                 (&["CertificateHash"], Ty::Str),
                 (&[], Ty::Str),
                 (&[], Ty::Str),
+                (&["OrgUnit"], Ty::Str),
+                (&["Organization"], Ty::Str),
             ],
             Kind::Revoked => [
                 (&["RequestID"], Ty::Int),
@@ -363,6 +365,8 @@ mod imp {
                 (&["CertificateHash"], Ty::Str),
                 (&["Request.RevokedWhen"], Ty::Date),
                 (&["Request.RevokedReason"], Ty::Reason),
+                (&["OrgUnit"], Ty::Str),
+                (&["Organization"], Ty::Str),
             ],
         };
         let cols: Vec<(i32, usize, Ty)> =
@@ -389,6 +393,7 @@ mod imp {
         while next_row(&rows)? >= 0 {
             let cv = unsafe { rows.EnumCertViewColumn().map_err(es)? };
             let mut r = Row::default();
+            let mut t: [String; 12] = Default::default();
             for (_, slot, ty) in &cols {
                 if next_col(&cv)? < 0 {
                     break;
@@ -412,8 +417,14 @@ mod imp {
                 if *slot == 2 {
                     s = template_name(&s, &mut tcache);
                 }
-                r.c[*slot] = s;
+                t[*slot] = s;
             }
+            // "Issued To" like the Windows certificate dialog: CN, else OU, else O, else full DN
+            let issued_to = [5, 10, 11, 6].iter().map(|&i| t[i].clone()).find(|x| !x.is_empty()).unwrap_or_default();
+            for i in 0..10 {
+                r.c[i] = std::mem::take(&mut t[i]);
+            }
+            r.c[6] = issued_to;
             r.id = r.c[0].parse().unwrap_or(0);
             batch.push(r);
             if batch.len() >= 2000 {
@@ -430,10 +441,18 @@ mod imp {
         Ok(())
     }
 
-    /// SANs of issued certificates with RequestID in lo..=hi (parsed from the raw certificate).
-    pub fn load_sans(server: &str, lo: i32, hi: i32, ids: &std::collections::HashSet<i64>, mut progress: impl FnMut(usize)) -> Result<HashMap<i64, String>, String> {
+    /// SANs of the wanted certificates (`ids`) inside the given RequestID ranges, newest range first.
+    pub fn load_sans(server: &str, ranges: &[(i32, i32)], ids: &std::collections::HashSet<i64>, mut progress: impl FnMut(usize)) -> Result<HashMap<i64, String>, String> {
         let _com = com_init()?;
-        let (_c2, v) = open(server)?;
+        let mut map = HashMap::new();
+        for &(lo, hi) in ranges {
+            scan(server, lo, hi, ids, &mut map, &mut progress)?;
+        }
+        Ok(map)
+    }
+
+    fn scan(server: &str, lo: i32, hi: i32, ids: &std::collections::HashSet<i64>, map: &mut HashMap<i64, String>, progress: &mut impl FnMut(usize)) -> Result<(), String> {
+        let (_com, v) = open(server)?;
         let id = idx(&v, &["RequestID"]).ok_or("RequestID column not found")?;
         let raw = idx(&v, &["RawCertificate"]).ok_or("RawCertificate column not found")?;
         let disp = idx(&v, &["Request.Disposition", "Disposition"]).ok_or("Disposition column not found")?;
@@ -447,15 +466,11 @@ mod imp {
         restrict(&v, id, SEEK_GE, SORT_DESC, vi(lo)).map_err(r)?; // newest first
         restrict(&v, id, SEEK_LE, 0, vi(hi)).map_err(r)?;
         let rows = unsafe { v.OpenView().map_err(|e| format!("open view: {}", es(e)))? };
-        let (mut map, mut n) = (HashMap::new(), 0usize);
+        let mut n = 0usize;
         while next_row(&rows)? >= 0 {
             let cv = unsafe { rows.EnumCertViewColumn().map_err(es)? };
             next_col(&cv)?;
             let Val::I(rid) = val(&cv, 0) else { continue };
-            n += 1;
-            if n % 250 == 0 {
-                progress(250);
-            }
             // the (large) raw certificate is only transferred for wanted rows
             if !ids.contains(&(rid as i64)) {
                 continue;
@@ -464,9 +479,13 @@ mod imp {
             if let Val::S(b) = val(&cv, 1) {
                 map.insert(rid as i64, san_from_cert(&b64(&b)));
             }
+            n += 1;
+            if n % 25 == 0 {
+                progress(25);
+            }
         }
-        progress(n % 250);
-        Ok(map)
+        progress(n % 25);
+        Ok(())
     }
 
     /// Raw DER of one certificate.
@@ -505,7 +524,7 @@ pub fn list_cas() -> Result<Vec<String>, String> {
     Err("Windows only".into())
 }
 #[cfg(not(windows))]
-pub fn load_sans(_: &str, _: i32, _: i32, _: &std::collections::HashSet<i64>, _: impl FnMut(usize)) -> Result<HashMap<i64, String>, String> {
+pub fn load_sans(_: &str, _: &[(i32, i32)], _: &std::collections::HashSet<i64>, _: impl FnMut(usize)) -> Result<HashMap<i64, String>, String> {
     Err("Windows only".into())
 }
 #[cfg(not(windows))]

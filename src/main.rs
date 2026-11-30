@@ -345,15 +345,47 @@ fn main() {
                 s.msg = "SANs are already loaded for all shown certificates".into();
                 return sync(&ui, &s);
             }
-            let lo = *ids.iter().min().unwrap();
-            let hi = *ids.iter().max().unwrap();
-            let total = st0.rows.iter().filter(|r| r.id >= lo && r.id <= hi).count();
-            let n = (total / 2000 + 1).min(8) as i64;
-            let chunk = (hi - lo) / n + 1;
+            // Wanted ids -> RequestID ranges (close ids are merged), split into pieces, newest first.
+            let mut v: Vec<i64> = ids.iter().copied().collect();
+            v.sort_unstable();
+            let build = |g: i64| {
+                let (mut r, mut a, mut p) = (vec![], v[0], v[0]);
+                for &x in &v[1..] {
+                    if x - p > g {
+                        r.push((a, p));
+                        a = x;
+                    }
+                    p = x;
+                }
+                r.push((a, p));
+                r
+            };
+            let mut ranges = build(10);
+            for g in [50, 250, 1000, 5000, 20000, 100000] {
+                if ranges.len() <= 300 {
+                    break;
+                }
+                ranges = build(g);
+            }
+            let mut pieces = vec![];
+            for (a, b) in ranges {
+                let mut x = a;
+                while x <= b {
+                    let e = (x + 4999).min(b);
+                    pieces.push((x, e));
+                    x = e + 1;
+                }
+            }
+            pieces.sort_by(|a, b| b.0.cmp(&a.0));
+            let n = pieces.len().clamp(1, 8);
+            let mut per: Vec<Vec<(i32, i32)>> = vec![vec![]; n];
+            for (i, p) in pieces.iter().enumerate() {
+                per[i % n].push((p.0 as i32, p.1 as i32));
+            }
             s.sans_loading = true;
-            s.sans_pending = n as usize;
+            s.sans_pending = n;
             s.sans_done = 0;
-            s.sans_total = total;
+            s.sans_total = ids.len();
             s.san_map.clear();
             s.san_err = None;
             s.progress = 0.0;
@@ -363,12 +395,11 @@ fn main() {
             let server = s.server.clone();
             drop(s);
             let ids = std::sync::Arc::new(ids);
-            for k in (0..n).rev() {
-                let (a, b) = ((lo + k * chunk) as i32, (hi.min(lo + (k + 1) * chunk - 1)) as i32);
+            for ranges in per {
                 let (tx, server, ids) = (tx.clone(), server.clone(), ids.clone());
                 std::thread::spawn(move || {
                     let txp = tx.clone();
-                    let r = ca::load_sans(&server, a, b, &ids, |d| {
+                    let r = ca::load_sans(&server, &ranges, &ids, |d| {
                         let _ = txp.send(Msg::SanProgress(d));
                     });
                     let _ = tx.send(Msg::SanPart(r));
@@ -610,9 +641,7 @@ fn main() {
                     let base = store.rows.len();
                     store.rows.extend(rows);
                     let before = store.view.len();
-                    if !default_sort {
-                        s.dirty = true; // re-sorted at most once per second while loading
-                    } else {
+                    if default_sort {
                         // server order == default sort: append without re-sorting
                         for i in base..store.rows.len() {
                             if matches(&store.rows[i], &f, &cf) {
@@ -621,6 +650,9 @@ fn main() {
                         }
                     }
                     let added = store.view.len() - before;
+                    if !default_sort {
+                        s.dirty = true; // re-sorted at most once per second while loading
+                    }
                     s.msg = format!("Loading… {} rows · {}", s.stores[t].rows.len(), dur(el));
                     drop(s);
                     if t == tab && added > 0 {

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Issued,
-    Failed,
+    Revoked,
 }
 
 /// One table row. Column layout depends on the tab (see `HEADERS` in main.rs).
@@ -12,7 +12,7 @@ pub enum Kind {
 #[derive(Default)]
 pub struct Row {
     pub id: i64,
-    pub c: [String; 9],
+    pub c: [String; 10],
     pub d3: f64,
     pub d4: f64,
 }
@@ -180,8 +180,7 @@ mod imp {
         Int,
         Date,
         Str,
-        Hres,
-        Disp,
+        Reason,
     }
 
     enum Val {
@@ -278,6 +277,23 @@ mod imp {
         unsafe { v.SetRestriction(CERT_VIEW_COLUMN_INDEX(col), CERT_VIEW_SEEK_OPERATOR_FLAGS(op), sort, &val).map_err(es) }
     }
 
+    fn reason(i: i32) -> String {
+        match i {
+            0 => "Unspecified",
+            1 => "Key compromise",
+            2 => "CA compromise",
+            3 => "Affiliation changed",
+            4 => "Superseded",
+            5 => "Cessation of operation",
+            6 => "Certificate hold",
+            8 => "Remove from CRL",
+            9 => "Privilege withdrawn",
+            10 => "AA compromise",
+            _ => return i.to_string(),
+        }
+        .into()
+    }
+
     fn com_init() -> Result<Com, String> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(es)? };
         Ok(Com)
@@ -323,7 +339,7 @@ mod imp {
 
     pub fn load(server: &str, kind: Kind, mut sink: impl FnMut(Vec<Row>)) -> Result<(), String> {
         let (_com, v) = open(server)?;
-        let spec: [(&[&str], Ty); 9] = match kind {
+        let spec: [(&[&str], Ty); 10] = match kind {
             Kind::Issued => [
                 (&["RequestID"], Ty::Int),
                 (&["Request.RequesterName"], Ty::Str),
@@ -334,17 +350,19 @@ mod imp {
                 (&["DistinguishedName"], Ty::Str),
                 (&["CertificateHash"], Ty::Str),
                 (&[], Ty::Str),
+                (&[], Ty::Str),
             ],
-            Kind::Failed => [
+            Kind::Revoked => [
                 (&["RequestID"], Ty::Int),
                 (&["Request.RequesterName"], Ty::Str),
                 (&["CertificateTemplate"], Ty::Str),
-                (&["Request.SubmittedWhen"], Ty::Date),
-                (&["Request.DispositionMessage"], Ty::Str),
-                (&["Request.CommonName"], Ty::Str),
-                (&["Request.DistinguishedName"], Ty::Str),
-                (&["Request.StatusCode"], Ty::Hres),
-                (&["Request.Disposition"], Ty::Disp),
+                (&["NotBefore"], Ty::Date),
+                (&["NotAfter"], Ty::Date),
+                (&["CommonName"], Ty::Str),
+                (&["DistinguishedName"], Ty::Str),
+                (&["CertificateHash"], Ty::Str),
+                (&["Request.RevokedWhen"], Ty::Date),
+                (&["Request.RevokedReason"], Ty::Reason),
             ],
         };
         let cols: Vec<(i32, usize, Ty)> =
@@ -360,10 +378,7 @@ mod imp {
         match kind {
             // 20 = issued; 30 = failed, 31 = denied
             Kind::Issued => restrict(&v, disp, SEEK_EQ, 0, vi(20))?,
-            Kind::Failed => {
-                restrict(&v, disp, SEEK_GE, 0, vi(30))?;
-                restrict(&v, disp, SEEK_LE, 0, vi(31))?;
-            }
+            Kind::Revoked => restrict(&v, disp, SEEK_EQ, 0, vi(21))?, // 21 = revoked
         }
         restrict(&v, rid, 0, SORT_DESC, unsafe { zeroed() })?;
 
@@ -380,19 +395,16 @@ mod imp {
                 let x = val(&cv, 0);
                 let mut s = match (ty, x) {
                     (Ty::Int, Val::I(i)) => i.to_string(),
-                    (Ty::Hres, Val::I(i)) => format!("0x{:08x}", i as u32),
-                    (Ty::Disp, Val::I(30)) => "Failed".into(),
-                    (Ty::Disp, Val::I(31)) => "Denied".into(),
-                    (Ty::Disp, Val::I(i)) => i.to_string(),
+                    (Ty::Reason, Val::I(i)) => reason(i),
                     (Ty::Date, Val::F(d)) => {
-                        if *slot == 3 {
-                            r.d3 = d;
-                        } else {
-                            r.d4 = d;
+                        match slot {
+                            3 => r.d3 = d,
+                            4 => r.d4 = d,
+                            _ => {}
                         }
                         ole_str(d)
                     }
-                    (Ty::Str, Val::S(s)) if *slot == 7 && kind == Kind::Issued => s.split_whitespace().collect(),
+                    (Ty::Str, Val::S(s)) if *slot == 7 => s.split_whitespace().collect(),
                     (Ty::Str, Val::S(s)) => s,
                     _ => String::new(),
                 };

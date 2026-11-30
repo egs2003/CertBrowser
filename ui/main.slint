@@ -1,6 +1,6 @@
 import { LineEdit, Button, ListView, ComboBox, ScrollView, CheckBox, ProgressIndicator } from "std-widgets.slint";
 
-export struct RowData { c0: string, c1: string, c2: string, c3: string, c4: string, c5: string, c6: string, c7: string, c8: string }
+export struct RowData { c0: string, c1: string, c2: string, c3: string, c4: string, c5: string, c6: string, c7: string, c8: string, c9: string }
 export struct ValRow { text: string, count: int, checked: bool }
 
 global Theme {
@@ -131,6 +131,7 @@ component CertRow inherits Rectangle {
         Cell { text: root.d.c6; width: root.widths[6]; }
         Cell { text: root.d.c7; width: root.widths[7]; }
         Cell { text: root.d.c8; width: root.widths[8]; }
+        Cell { text: root.d.c9; width: root.widths[9]; }
     }
     ContextMenuArea {
         Menu {
@@ -191,16 +192,17 @@ export component MainWindow inherits Window {
     callback open-filter(int);
     callback close-filter();
     callback fp-changed();
+    callback fp-search();
     callback fp-toggle(int, bool);
     callback fp-select-shown();
     callback fp-clear();
 
-    property <length> total: root.widths[0] + root.widths[1] + root.widths[2] + root.widths[3] + root.widths[4] + root.widths[5] + root.widths[6] + root.widths[7] + root.widths[8] + 40px;
+    property <length> total: root.widths[0] + root.widths[1] + root.widths[2] + root.widths[3] + root.widths[4] + root.widths[5] + root.widths[6] + root.widths[7] + root.widths[8] + root.widths[9] + 40px;
 
     pure function col-x(k: int) -> length {
         return 26px + sv.viewport-x + (k > 0 ? root.widths[0] : 0px) + (k > 1 ? root.widths[1] : 0px) + (k > 2 ? root.widths[2] : 0px)
             + (k > 3 ? root.widths[3] : 0px) + (k > 4 ? root.widths[4] : 0px) + (k > 5 ? root.widths[5] : 0px)
-            + (k > 6 ? root.widths[6] : 0px) + (k > 7 ? root.widths[7] : 0px) + 8px * k;
+            + (k > 6 ? root.widths[6] : 0px) + (k > 7 ? root.widths[7] : 0px) + (k > 8 ? root.widths[8] : 0px) + 8px * k;
     }
 
     function emit-filters() {
@@ -231,7 +233,7 @@ export component MainWindow inherits Window {
         HorizontalLayout {
             spacing: 8px;
             TabButton { text: "Issued Certificates"; active: root.tab == 0; clicked => { root.set-tab(0); } }
-            TabButton { text: "Failed Requests"; active: root.tab == 1; clicked => { root.set-tab(1); } }
+            TabButton { text: "Revoked Certificates"; active: root.tab == 1; clicked => { root.set-tab(1); } }
             Rectangle { }
             if root.tab == 0: Text {
                 text: root.sans-loaded ? "SANs loaded" : "SAN search needs a separate scan of all certificates. This can take several minutes.";
@@ -252,8 +254,8 @@ export component MainWindow inherits Window {
                 padding: 12px;
                 spacing: 10px;
                 f-gen := Field { label: "Search (all columns, words are combined with AND)"; hint: "words, ID, hash, SAN…"; edited => { root.emit-filters(); } }
-                f-ef := Field { label: root.tab == 0 ? "Valid from (on or after)" : "Submitted (on or after)"; hint: "YYYY-MM-DD or DD.MM.YYYY"; width: 170px; edited => { root.emit-filters(); } }
-                f-xt := Field { label: "Valid until (on or before)"; hint: "YYYY-MM-DD or DD.MM.YYYY"; width: 170px; visible: root.tab == 0; edited => { root.emit-filters(); } }
+                f-ef := Field { label: "Valid from (on or after)"; hint: "YYYY-MM-DD or DD.MM.YYYY"; width: 170px; edited => { root.emit-filters(); } }
+                f-xt := Field { label: "Valid until (on or before)"; hint: "YYYY-MM-DD or DD.MM.YYYY"; width: 170px; edited => { root.emit-filters(); } }
             }
         }
 
@@ -342,7 +344,7 @@ export component MainWindow inherits Window {
                 Text { text: "Does not contain (none of)"; font-size: 11px; color: Theme.muted; }
                 LineEdit { text <=> root.fp-exc; placeholder-text: "e.g. test, old"; edited(t) => { root.fp-changed(); } }
                 Text { text: "Values"; font-size: 11px; color: Theme.muted; }
-                LineEdit { text <=> root.fp-vsearch; placeholder-text: "search in values…"; edited(t) => { root.fp-changed(); } }
+                LineEdit { text <=> root.fp-vsearch; placeholder-text: "search in values…"; edited(t) => { root.fp-search(); } }
                 Rectangle {
                     height: 56px;
                     background: Theme.head;

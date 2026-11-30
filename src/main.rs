@@ -14,10 +14,10 @@ use std::{
 
 slint::include_modules!();
 
-const NC: usize = 9;
-const HEADERS: [[&str; NC]; 2] = [
-    ["Request ID", "Requester", "Template", "Valid from", "Valid until", "Common Name", "Issued To", "Hash", "SANs"],
-    ["Request ID", "Requester", "Template", "Submitted", "Status", "Common Name", "Request DN", "Error code", "Disposition"],
+const NC: usize = 10;
+const HEADERS: [&[&str]; 2] = [
+    &["Request ID", "Requester", "Template", "Valid from", "Valid until", "Common Name", "Issued To", "Hash", "SANs"],
+    &["Request ID", "Requester", "Template", "Valid from", "Valid until", "Common Name", "Issued To", "Hash", "Revoked on", "Reason"],
 ];
 
 #[derive(Default)]
@@ -46,7 +46,7 @@ impl ColFilter {
     fn ok(&self, c: &str) -> bool {
         (self.inc.is_empty() || self.inc.iter().any(|t| has(c, t)))
             && !self.exc.iter().any(|t| has(c, t))
-            && (self.vals.is_empty() || self.vals.contains(c) != self.val_exclude)
+            && (self.vals.is_empty() || self.vals.contains(&c.to_lowercase()) != self.val_exclude)
     }
 }
 
@@ -59,8 +59,7 @@ struct Filter {
 
 struct Fp {
     col: usize,
-    distinct: Vec<(String, usize)>,
-    shown: Vec<String>,
+    shown: Vec<String>, // lowercase keys of the listed values
 }
 
 #[derive(Default)]
@@ -109,7 +108,7 @@ impl Model for RowsModel {
         let st = &s.stores[s.tab];
         let r = &st.rows[*st.view.get(i)?];
         let g = |k: usize| SharedString::from(r.c[k].as_str());
-        Some(RowData { c0: g(0), c1: g(1), c2: g(2), c3: g(3), c4: g(4), c5: g(5), c6: g(6), c7: g(7), c8: g(8) })
+        Some(RowData { c0: g(0), c1: g(1), c2: g(2), c3: g(3), c4: g(4), c5: g(5), c6: g(6), c7: g(7), c8: g(8), c9: g(9) })
     }
     fn model_tracker(&self) -> &dyn ModelTracker {
         &self.n
@@ -146,7 +145,7 @@ fn refresh(s: &mut State) {
         let o = match col {
             0 => a.id.cmp(&b.id),
             3 => a.d3.total_cmp(&b.d3),
-            4 if tab == 0 => a.d4.total_cmp(&b.d4),
+            4 => a.d4.total_cmp(&b.d4),
             _ => ci(&a.c[col], &b.c[col]),
         };
         if asc { o } else { o.reverse() }
@@ -186,22 +185,40 @@ fn reapply(ui: &MainWindow, st: &Rc<RefCell<State>>, model: &RowsModel) {
     model.n.reset();
 }
 
-/// Rebuilds the value list of the open filter panel.
+/// Rebuilds the value list of the open filter panel (Excel style: only values that
+/// pass all *other* filters, case-insensitive, sorted).
 fn fp_list(ui: &MainWindow, st: &Rc<RefCell<State>>) {
     let mut g = st.borrow_mut();
     let s = &mut *g;
     let Some(fp) = s.fp.as_mut() else { return };
+    let col = fp.col;
+    let mut cf = s.colf[s.tab].clone();
+    let own = std::mem::take(&mut cf[col]);
+    let mut m: HashMap<String, (&str, usize)> = HashMap::new();
+    for r in &s.stores[s.tab].rows {
+        if matches(r, &s.filter, &cf) {
+            let v = r.c[col].as_str();
+            m.entry(v.to_lowercase()).or_insert((v, 0)).1 += 1;
+        }
+    }
+    let mut all: Vec<(String, &str, usize)> = m.into_iter().map(|(k, (d, c))| (k, d, c)).collect();
+    if col == 0 {
+        all.sort_by_key(|x| x.0.parse::<i64>().unwrap_or(0));
+    } else {
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+    }
     let q = ui.get_fp_vsearch().to_lowercase();
-    let cf = &s.colf[s.tab][fp.col];
-    let hits: Vec<&(String, usize)> = fp.distinct.iter().filter(|(v, _)| has(v, &q)).collect();
+    let hits: Vec<&(String, &str, usize)> = all.iter().filter(|x| has(&x.0, &q)).collect();
     let n = hits.len();
-    let top: Vec<(String, usize)> = hits.into_iter().take(500).cloned().collect();
-    let vals: Vec<ValRow> =
-        top.iter().map(|(v, c)| ValRow { text: v.as_str().into(), count: *c as i32, checked: cf.vals.contains(v) }).collect();
-    fp.shown = top.into_iter().map(|x| x.0).collect();
+    let vals: Vec<ValRow> = hits
+        .iter()
+        .take(500)
+        .map(|x| ValRow { text: x.1.into(), count: x.2 as i32, checked: own.vals.contains(&x.0) })
+        .collect();
+    fp.shown = hits.iter().take(500).map(|x| x.0.clone()).collect();
     ui.set_fp_vals(ModelRc::from(Rc::new(VecModel::from(vals))));
-    let more = if n > 500 { " (first 500 shown)" } else { "" };
-    ui.set_fp_info(format!("{} matching of {} distinct values{more}", n, fp.distinct.len()).into());
+    let more = if n > 500 { " – first 500 shown, use the search" } else { "" };
+    ui.set_fp_info(format!("{n} values{more}").into());
 }
 
 fn terms(s: &str) -> Vec<String> {
@@ -221,7 +238,7 @@ fn main() {
     let (tx, rx) = mpsc::channel::<Msg>();
 
     // ---- column widths ----
-    let widths = Rc::new(VecModel::from(vec![80.0f32, 150.0, 190.0, 120.0, 120.0, 190.0, 260.0, 250.0, 300.0]));
+    let widths = Rc::new(VecModel::from(vec![80.0f32, 150.0, 190.0, 120.0, 120.0, 190.0, 260.0, 250.0, 300.0, 0.0]));
     ui.set_widths(ModelRc::from(widths.clone()));
     ui.on_resize({
         let widths = widths.clone();
@@ -290,7 +307,7 @@ fn main() {
             sync(&ui, &s);
             drop(s);
             model.n.reset();
-            let (tx, kind) = (tx.clone(), if tab == 0 { Kind::Issued } else { Kind::Failed });
+            let (tx, kind) = (tx.clone(), if tab == 0 { Kind::Issued } else { Kind::Revoked });
             std::thread::spawn(move || {
                 let r = ca::load(&server, kind, |rows| {
                     let _ = tx.send(Msg::Batch(tab, rows));
@@ -343,7 +360,7 @@ fn main() {
 
     // ---- tabs, sorting, filters ----
     ui.on_set_tab({
-        let (st, w, model) = (st.clone(), ui.as_weak(), model.clone());
+        let (st, w, model, widths) = (st.clone(), ui.as_weak(), model.clone(), widths.clone());
         move |t| {
             let ui = w.upgrade().unwrap();
             {
@@ -353,9 +370,10 @@ fn main() {
                 }
                 s.tab = t as usize;
                 s.fp = None;
-                if s.tab == 1 && s.sort.0 == 4 {
-                    s.sort = (0, false);
-                }
+                // columns 8/9 differ between the tabs (SANs vs. revoked on / reason)
+                let (w8, w9) = if s.tab == 0 { (300.0, 0.0) } else { (130.0, 170.0) };
+                widths.set_row_data(8, w8);
+                widths.set_row_data(9, w9);
             }
             ui.set_fp_col(-1);
             reapply(&ui, &st, &model);
@@ -396,19 +414,13 @@ fn main() {
             let col = col as usize;
             {
                 let mut s = st.borrow_mut();
-                let mut m: HashMap<&str, usize> = HashMap::new();
-                for r in &s.stores[s.tab].rows {
-                    *m.entry(r.c[col].as_str()).or_default() += 1;
-                }
-                let mut distinct: Vec<(String, usize)> = m.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-                distinct.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 let cf = s.colf[s.tab][col].clone();
                 ui.set_fp_title(HEADERS[s.tab][col].into());
                 ui.set_fp_inc(cf.inc_raw.as_str().into());
                 ui.set_fp_exc(cf.exc_raw.as_str().into());
                 ui.set_fp_exclude(cf.val_exclude);
                 ui.set_fp_vsearch("".into());
-                s.fp = Some(Fp { col, distinct, shown: vec![] });
+                s.fp = Some(Fp { col, shown: vec![] });
             }
             ui.set_fp_col(col as i32);
             fp_list(&ui, &st);
@@ -439,6 +451,10 @@ fn main() {
             reapply(&ui, &st, &model);
             fp_list(&ui, &st);
         }
+    });
+    ui.on_fp_search({
+        let (st, w) = (st.clone(), ui.as_weak());
+        move || fp_list(&w.upgrade().unwrap(), &st)
     });
     ui.on_fp_toggle({
         let (st, w, model) = (st.clone(), ui.as_weak(), model.clone());
@@ -493,11 +509,7 @@ fn main() {
         move |i| {
             let ui = w.upgrade().unwrap();
             let mut s = st.borrow_mut();
-            if s.tab != 0 {
-                s.msg = "Failed requests have no certificate".into();
-                return sync(&ui, &s);
-            }
-            let store = &s.stores[0];
+            let store = &s.stores[s.tab];
             let Some(id) = store.view.get(i.max(0) as usize).map(|&r| store.rows[r].id) else { return };
             let server = s.server.clone();
             s.msg = format!("Opening certificate {id}…");
@@ -536,7 +548,7 @@ fn main() {
             // Dialog first: it pumps messages, so no RefCell borrow may be held meanwhile.
             let Some(path) = rfd::FileDialog::new()
                 .add_filter("CSV", &["csv"])
-                .set_file_name(if tab == 0 { "issued-certificates.csv" } else { "failed-requests.csv" })
+                .set_file_name(if tab == 0 { "issued-certificates.csv" } else { "revoked-certificates.csv" })
                 .save_file()
             else {
                 return;
@@ -547,7 +559,7 @@ fn main() {
             out += &HEADERS[tab].join(";");
             out += "\r\n";
             for &i in &store.view {
-                let line: Vec<String> = store.rows[i].c.iter().map(|c| csv(c)).collect();
+                let line: Vec<String> = store.rows[i].c.iter().take(HEADERS[tab].len()).map(|c| csv(c)).collect();
                 out += &line.join(";");
                 out += "\r\n";
             }

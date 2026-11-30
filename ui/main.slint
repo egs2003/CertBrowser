@@ -1,6 +1,7 @@
-import { LineEdit, Button, ListView, ComboBox } from "std-widgets.slint";
+import { LineEdit, Button, ListView, ComboBox, ScrollView, CheckBox, ProgressIndicator } from "std-widgets.slint";
 
-export struct RowData { c0: string, c1: string, c2: string, c3: string, c4: string, c5: string, c6: string, c7: string }
+export struct RowData { c0: string, c1: string, c2: string, c3: string, c4: string, c5: string, c6: string, c7: string, c8: string }
+export struct ValRow { text: string, count: int, checked: bool }
 
 global Theme {
     out property <color> bg: #f4f6fa;
@@ -25,12 +26,15 @@ component HeaderCell inherits Rectangle {
     in property <string> label;
     in property <bool> active;
     in property <bool> asc;
+    in property <bool> filtered;
     callback clicked;
     callback resize(length);
-    TouchArea { x: 0; width: parent.width - 8px; clicked => { root.clicked(); } }
+    callback autofit;
+    callback filter-clicked;
+    TouchArea { x: 0; width: parent.width - 30px; clicked => { root.clicked(); } }
     Text {
         x: 0;
-        width: parent.width - 10px;
+        width: parent.width - 32px;
         text: root.label + (root.active ? (root.asc ? "  ▲" : "  ▼") : "");
         font-size: 12px;
         font-weight: 700;
@@ -39,12 +43,23 @@ component HeaderCell inherits Rectangle {
         overflow: elide;
     }
     Rectangle {
+        x: parent.width - 30px;
+        y: 7px;
+        width: 20px;
+        height: parent.height - 14px;
+        border-radius: 4px;
+        background: root.filtered ? Theme.accent : (fb.has-hover ? Theme.hover : transparent);
+        Text { text: "▾"; font-size: 12px; color: root.filtered ? white : Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+        fb := TouchArea { clicked => { root.filter-clicked(); } }
+    }
+    Rectangle {
         x: parent.width - 8px;
         width: 8px;
         Rectangle { x: 3px; width: 2px; background: grip.has-hover || grip.pressed ? Theme.accent : Theme.border; }
         grip := TouchArea {
             mouse-cursor: MouseCursor.col-resize;
             moved => { root.resize(self.mouse-x - self.pressed-x); }
+            double-clicked => { root.autofit(); }
         }
     }
 }
@@ -84,9 +99,17 @@ component Field inherits VerticalLayout {
 component CertRow inherits Rectangle {
     in property <RowData> d;
     in property <int> idx;
+    in property <bool> selected;
     in property <[length]> widths;
+    callback clicked;
+    callback activated;
+    callback open-cert;
     height: 28px;
-    background: mod(root.idx, 2) == 0 ? Theme.surface : Theme.alt;
+    background: root.selected ? Theme.hover : (mod(root.idx, 2) == 0 ? Theme.surface : Theme.alt);
+    TouchArea {
+        clicked => { root.clicked(); }
+        double-clicked => { root.activated(); }
+    }
     HorizontalLayout {
         padding-left: 10px;
         spacing: 8px;
@@ -98,6 +121,14 @@ component CertRow inherits Rectangle {
         Cell { text: root.d.c5; width: root.widths[5]; }
         Cell { text: root.d.c6; width: root.widths[6]; }
         Cell { text: root.d.c7; width: root.widths[7]; }
+        Cell { text: root.d.c8; width: root.widths[8]; }
+    }
+    ContextMenuArea {
+        Menu {
+            MenuItem { title: "Open certificate"; activated => { root.open-cert(); } }
+            MenuSeparator { }
+            MenuItem { title: "Revoke certificate… (coming soon)"; enabled: false; }
+        }
     }
 }
 
@@ -117,24 +148,54 @@ export component MainWindow inherits Window {
     in property <string> status;
     in property <string> count;
     in property <bool> busy;
+    in property <bool> indeterminate;
+    in property <float> progress: -1;
     in property <bool> sans-loaded;
     in property <int> tab;
     in property <int> sort-col;
     in property <bool> sort-asc;
     in property <[string]> headers;
+    in property <[bool]> col-filtered;
     in property <[RowData]> rows;
+    in-out property <int> sel-row: -1;
+
+    // column filter panel
+    in property <int> fp-col: -1;
+    in property <string> fp-title;
+    in property <string> fp-info;
+    in property <[ValRow]> fp-vals;
+    in-out property <string> fp-inc;
+    in-out property <string> fp-exc;
+    in-out property <string> fp-vsearch;
+    in-out property <bool> fp-exclude;
 
     callback load(string);
     callback ca-selected(int);
     callback resize(int, length);
+    callback autofit(int);
     callback set-tab(int);
     callback sort(int);
     callback export-csv();
     callback load-sans();
-    callback filters-changed(string, string, string, string, string, string, string, string, string);
+    callback open-cert(int);
+    callback filters-changed(string, string, string, string, string);
+    callback open-filter(int);
+    callback close-filter();
+    callback fp-changed();
+    callback fp-toggle(int, bool);
+    callback fp-select-shown();
+    callback fp-clear();
+
+    property <length> total: root.widths[0] + root.widths[1] + root.widths[2] + root.widths[3] + root.widths[4] + root.widths[5] + root.widths[6] + root.widths[7] + root.widths[8] + 40px;
+
+    pure function col-x(k: int) -> length {
+        return 26px + sv.viewport-x + (k > 0 ? root.widths[0] : 0px) + (k > 1 ? root.widths[1] : 0px) + (k > 2 ? root.widths[2] : 0px)
+            + (k > 3 ? root.widths[3] : 0px) + (k > 4 ? root.widths[4] : 0px) + (k > 5 ? root.widths[5] : 0px)
+            + (k > 6 ? root.widths[6] : 0px) + (k > 7 ? root.widths[7] : 0px) + 8px * k;
+    }
 
     function emit-filters() {
-        root.filters-changed(f-gen.value, f-req.value, f-tpl.value, f-san.value, f-ef.value, f-et.value, f-xf.value, f-xt.value, f-not.value);
+        root.filters-changed(f-gen.value, f-ef.value, f-et.value, f-xf.value, f-xt.value);
     }
 
     VerticalLayout {
@@ -164,7 +225,7 @@ export component MainWindow inherits Window {
             TabButton { text: "Failed Requests"; active: root.tab == 1; clicked => { root.set-tab(1); } }
             Rectangle { }
             if root.tab == 0: Text {
-                text: root.sans-loaded ? "SANs loaded" : "SAN search needs a separate scan of the CA database. This can take several minutes.";
+                text: root.sans-loaded ? "SANs loaded" : "SAN search needs a separate scan of all certificates. This can take several minutes.";
                 font-size: 11px;
                 color: Theme.muted;
                 vertical-alignment: center;
@@ -177,18 +238,15 @@ export component MainWindow inherits Window {
             border-radius: 10px;
             border-width: 1px;
             border-color: Theme.border;
+            height: 74px;
             HorizontalLayout {
                 padding: 12px;
                 spacing: 10px;
-                f-gen := Field { label: "Search (all columns)"; hint: "words, ID, hash…"; edited => { root.emit-filters(); } }
-                f-not := Field { label: "Exclude (any column)"; hint: "a, b; separate with , or ;"; edited => { root.emit-filters(); } }
-                f-req := Field { label: "Requester"; hint: "DOMAIN\\user"; edited => { root.emit-filters(); } }
-                f-tpl := Field { label: "Template"; hint: "template name / OID"; edited => { root.emit-filters(); } }
-                f-san := Field { label: root.tab == 0 ? "SAN (after loading)" : "SAN (issued only)"; hint: "dns / ip / upn"; edited => { root.emit-filters(); } }
-                f-ef := Field { label: root.tab == 0 ? "Effective from" : "Submitted from"; hint: "YYYY-MM-DD"; width: 110px; edited => { root.emit-filters(); } }
-                f-et := Field { label: root.tab == 0 ? "Effective to" : "Submitted to"; hint: "YYYY-MM-DD"; width: 110px; edited => { root.emit-filters(); } }
-                f-xf := Field { label: "Expires from"; hint: "YYYY-MM-DD"; width: 110px; edited => { root.emit-filters(); } }
-                f-xt := Field { label: "Expires to"; hint: "YYYY-MM-DD"; width: 110px; edited => { root.emit-filters(); } }
+                f-gen := Field { label: "Search (all columns, words are combined with AND)"; hint: "words, ID, hash, SAN…"; edited => { root.emit-filters(); } }
+                f-ef := Field { label: root.tab == 0 ? "Effective from" : "Submitted from"; hint: "YYYY-MM-DD"; width: 120px; edited => { root.emit-filters(); } }
+                f-et := Field { label: root.tab == 0 ? "Effective to" : "Submitted to"; hint: "YYYY-MM-DD"; width: 120px; edited => { root.emit-filters(); } }
+                f-xf := Field { label: "Expires from"; hint: "YYYY-MM-DD"; width: 120px; edited => { root.emit-filters(); } }
+                f-xt := Field { label: "Expires to"; hint: "YYYY-MM-DD"; width: 120px; edited => { root.emit-filters(); } }
             }
         }
 
@@ -198,33 +256,106 @@ export component MainWindow inherits Window {
             border-width: 1px;
             border-color: Theme.border;
             clip: true;
-            VerticalLayout {
-                Rectangle {
-                    height: 34px;
-                    background: Theme.head;
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        spacing: 8px;
-                        for h[k] in root.headers: HeaderCell {
-                            width: root.widths[k];
-                            label: h;
-                            active: root.sort-col == k;
-                            asc: root.sort-asc;
-                            clicked => { root.sort(k); }
-                            resize(d) => { root.resize(k, d); }
+            sv := ScrollView {
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                viewport-width: max(root.total, self.visible-width);
+                viewport-height: self.visible-height;
+                VerticalLayout {
+                    width: max(root.total, sv.visible-width);
+                    height: sv.visible-height;
+                    Rectangle {
+                        height: 34px;
+                        background: Theme.head;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            spacing: 8px;
+                            for h[k] in root.headers: HeaderCell {
+                                width: root.widths[k];
+                                label: h;
+                                active: root.sort-col == k;
+                                asc: root.sort-asc;
+                                filtered: root.col-filtered[k];
+                                clicked => { root.sort(k); }
+                                resize(d) => { root.resize(k, d); }
+                                autofit => { root.autofit(k); }
+                                filter-clicked => { root.open-filter(k); }
+                            }
                         }
                     }
-                }
-                ListView {
-                    for d[i] in root.rows: CertRow { d: d; idx: i; widths: root.widths; }
+                    ListView {
+                        for d[i] in root.rows: CertRow {
+                            d: d;
+                            idx: i;
+                            widths: root.widths;
+                            selected: root.sel-row == i;
+                            clicked => { root.sel-row = i; }
+                            activated => { root.open-cert(i); }
+                            open-cert => { root.sel-row = i; root.open-cert(i); }
+                        }
+                    }
                 }
             }
         }
 
         HorizontalLayout {
-            Text { text: root.count; font-size: 12px; font-weight: 600; color: Theme.text; }
-            Rectangle { }
-            Text { text: root.status; font-size: 12px; color: Theme.muted; horizontal-alignment: right; }
+            spacing: 12px;
+            Text { text: root.count; font-size: 12px; font-weight: 600; color: Theme.text; vertical-alignment: center; }
+            if root.indeterminate || root.progress >= 0: ProgressIndicator {
+                width: 220px;
+                indeterminate: root.indeterminate;
+                progress: root.progress;
+            }
+            Text { text: root.status; font-size: 12px; color: Theme.muted; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+        }
+    }
+
+    if root.fp-col >= 0: Rectangle {
+        width: root.width;
+        height: root.height;
+        TouchArea { clicked => { root.close-filter(); } }
+        Rectangle {
+            x: max(8px, min(root.col-x(root.fp-col), root.width - 368px));
+            y: 190px;
+            width: 360px;
+            height: min(520px, root.height - 210px);
+            background: Theme.surface;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000030;
+            drop-shadow-offset-y: 6px;
+            TouchArea { }
+            VerticalLayout {
+                padding: 14px;
+                spacing: 6px;
+                Text { text: "Filter: " + root.fp-title; font-size: 15px; font-weight: 700; color: Theme.text; }
+                Text { text: "Contains (any of; separate with , or ;)"; font-size: 11px; color: Theme.muted; }
+                LineEdit { text <=> root.fp-inc; placeholder-text: "e.g. web, mail"; edited(t) => { root.fp-changed(); } }
+                Text { text: "Does not contain (none of)"; font-size: 11px; color: Theme.muted; }
+                LineEdit { text <=> root.fp-exc; placeholder-text: "e.g. test, old"; edited(t) => { root.fp-changed(); } }
+                Text { text: "Values"; font-size: 11px; color: Theme.muted; }
+                LineEdit { text <=> root.fp-vsearch; placeholder-text: "search in values…"; edited(t) => { root.fp-changed(); } }
+                CheckBox { text: "Exclude the checked values instead of showing only them"; checked <=> root.fp-exclude; toggled => { root.fp-changed(); } }
+                ListView {
+                    for v[i] in root.fp-vals: Rectangle {
+                        height: 26px;
+                        CheckBox {
+                            text: v.text + "  (" + v.count + ")";
+                            checked: v.checked;
+                            toggled => { root.fp-toggle(i, self.checked); }
+                        }
+                    }
+                }
+                Text { text: root.fp-info; font-size: 11px; color: Theme.muted; overflow: elide; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button { text: "Check shown"; clicked => { root.fp-select-shown(); } }
+                    Button { text: "Clear"; clicked => { root.fp-clear(); } }
+                    Rectangle { }
+                    Button { text: "Close"; primary: true; clicked => { root.close-filter(); } }
+                }
+            }
         }
     }
 }

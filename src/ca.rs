@@ -12,7 +12,7 @@ pub enum Kind {
 #[derive(Default)]
 pub struct Row {
     pub id: i64,
-    pub c: [String; 8],
+    pub c: [String; 9],
     pub d3: f64,
     pub d4: f64,
 }
@@ -292,7 +292,7 @@ mod imp {
                     return oid.to_string();
                 }
                 match (*p).pwszName.to_string() {
-                    Ok(n) if !n.is_empty() => format!("{n} ({oid})"),
+                    Ok(n) if !n.is_empty() => n,
                     _ => oid.to_string(),
                 }
             })
@@ -318,7 +318,7 @@ mod imp {
 
     pub fn load(server: &str, kind: Kind, mut sink: impl FnMut(Vec<Row>)) -> Result<(), String> {
         let (_com, v) = open(server)?;
-        let spec: [(&[&str], Ty); 8] = match kind {
+        let spec: [(&[&str], Ty); 9] = match kind {
             Kind::Issued => [
                 (&["RequestID"], Ty::Int),
                 (&["Request.RequesterName"], Ty::Str),
@@ -326,6 +326,7 @@ mod imp {
                 (&["NotBefore"], Ty::Date),
                 (&["NotAfter"], Ty::Date),
                 (&["CommonName"], Ty::Str),
+                (&["DistinguishedName"], Ty::Str),
                 (&["CertificateHash"], Ty::Str),
                 (&[], Ty::Str),
             ],
@@ -336,6 +337,7 @@ mod imp {
                 (&["Request.SubmittedWhen"], Ty::Date),
                 (&["Request.DispositionMessage"], Ty::Str),
                 (&["Request.CommonName"], Ty::Str),
+                (&["Request.DistinguishedName"], Ty::Str),
                 (&["Request.StatusCode"], Ty::Hres),
                 (&["Request.Disposition"], Ty::Disp),
             ],
@@ -385,7 +387,7 @@ mod imp {
                         }
                         ole_str(d)
                     }
-                    (Ty::Str, Val::S(s)) if *slot == 6 && kind == Kind::Issued => s.split_whitespace().collect(),
+                    (Ty::Str, Val::S(s)) if *slot == 7 && kind == Kind::Issued => s.split_whitespace().collect(),
                     (Ty::Str, Val::S(s)) => s,
                     _ => String::new(),
                 };
@@ -406,9 +408,10 @@ mod imp {
         Ok(())
     }
 
-    /// Reads every issued certificate and extracts its SAN extension. Slow on big CAs.
-    pub fn load_sans(server: &str) -> Result<HashMap<i64, String>, String> {
-        let (_com, v) = open(server)?;
+    /// SANs of issued certificates with RequestID in lo..=hi (parsed from the raw certificate).
+    pub fn load_sans(server: &str, lo: i32, hi: i32, mut progress: impl FnMut(usize)) -> Result<HashMap<i64, String>, String> {
+        let _com = com_init()?;
+        let (_c2, v) = open(server)?;
         let id = idx(&v, &["RequestID"]).ok_or("RequestID column not found")?;
         let raw = idx(&v, &["RawCertificate"]).ok_or("RawCertificate column not found")?;
         let disp = idx(&v, &["Request.Disposition", "Disposition"]).ok_or("Disposition column not found")?;
@@ -417,28 +420,58 @@ mod imp {
             v.SetResultColumn(id).map_err(es)?;
             v.SetResultColumn(raw).map_err(es)?;
         }
-        restrict(&v, disp, SEEK_EQ, 0, vi(20)).map_err(|e| format!("restriction: {e}"))?;
+        let r = |e: String| format!("restriction: {e}");
+        restrict(&v, disp, SEEK_EQ, 0, vi(20)).map_err(r)?;
+        restrict(&v, id, SEEK_GE, 0, vi(lo)).map_err(r)?;
+        restrict(&v, id, SEEK_LE, 0, vi(hi)).map_err(r)?;
         let rows = unsafe { v.OpenView().map_err(|e| format!("open view: {}", es(e)))? };
-        let mut map = HashMap::new();
+        let (mut map, mut n) = (HashMap::new(), 0usize);
         while next_row(&rows)? >= 0 {
             let cv = unsafe { rows.EnumCertViewColumn().map_err(es)? };
             next_col(&cv)?;
             let Val::I(rid) = val(&cv, 0) else { continue };
             next_col(&cv)?;
-            // 1 = CV_OUT_BASE64 (no header)
             if let Val::S(b) = val(&cv, 1) {
                 let san = san_from_cert(&b64(&b));
                 if !san.is_empty() {
                     map.insert(rid as i64, san);
                 }
             }
+            n += 1;
+            if n % 250 == 0 {
+                progress(250);
+            }
         }
+        progress(n % 250);
         Ok(map)
+    }
+
+    /// Raw DER of one certificate.
+    pub fn fetch_cert(server: &str, id: i64) -> Result<Vec<u8>, String> {
+        let _com = com_init()?;
+        let (_c2, v) = open(server)?;
+        let rid = idx(&v, &["RequestID"]).ok_or("RequestID column not found")?;
+        let raw = idx(&v, &["RawCertificate"]).ok_or("RawCertificate column not found")?;
+        unsafe {
+            v.SetResultColumnCount(1).map_err(es)?;
+            v.SetResultColumn(raw).map_err(es)?;
+        }
+        restrict(&v, rid, SEEK_EQ, 0, vi(id as i32))?;
+        let rows = unsafe { v.OpenView().map_err(es)? };
+        if next_row(&rows)? < 0 {
+            return Err("Certificate not found".into());
+        }
+        let cv = unsafe { rows.EnumCertViewColumn().map_err(es)? };
+        next_col(&cv)?;
+        match val(&cv, 1) {
+            Val::S(b) => Ok(b64(&b)),
+            _ => Err("Certificate has no data".into()),
+        }
     }
 }
 
 #[cfg(windows)]
-pub use imp::{list_cas, load, load_sans};
+pub use imp::{fetch_cert, list_cas, load, load_sans};
 
 #[cfg(not(windows))]
 pub fn load(_: &str, _: Kind, _: impl FnMut(Vec<Row>)) -> Result<(), String> {
@@ -449,6 +482,10 @@ pub fn list_cas() -> Result<Vec<String>, String> {
     Err("Windows only".into())
 }
 #[cfg(not(windows))]
-pub fn load_sans(_: &str) -> Result<HashMap<i64, String>, String> {
+pub fn load_sans(_: &str, _: i32, _: i32, _: impl FnMut(usize)) -> Result<HashMap<i64, String>, String> {
+    Err("Windows only".into())
+}
+#[cfg(not(windows))]
+pub fn fetch_cert(_: &str, _: i64) -> Result<Vec<u8>, String> {
     Err("Windows only".into())
 }

@@ -3,13 +3,21 @@ mod ca;
 
 use ca::{Kind, Row};
 use slint::{Model, ModelNotify, ModelRc, ModelTracker, SharedString, Timer, TimerMode, VecModel};
-use std::{cell::RefCell, cmp::Ordering, collections::HashMap, rc::Rc, sync::mpsc, time::Duration};
+use std::{
+    cell::RefCell,
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 slint::include_modules!();
 
-const HEADERS: [[&str; 8]; 2] = [
-    ["Request ID", "Requester", "Template", "Effective", "Expiration", "Common Name", "Hash", "SANs"],
-    ["Request ID", "Requester", "Template", "Submitted", "Status", "Common Name", "Error code", "Disposition"],
+const NC: usize = 9;
+const HEADERS: [[&str; NC]; 2] = [
+    ["Request ID", "Requester", "Template", "Effective", "Expiration", "Common Name", "Issued To", "Hash", "SANs"],
+    ["Request ID", "Requester", "Template", "Submitted", "Status", "Common Name", "Request DN", "Error code", "Disposition"],
 ];
 
 #[derive(Default)]
@@ -20,17 +28,41 @@ struct Store {
     sans: bool,
 }
 
+/// Per-column filter: text (contains any / contains none) and exact-value selection.
+#[derive(Clone, Default)]
+struct ColFilter {
+    inc: Vec<String>,
+    exc: Vec<String>,
+    inc_raw: String,
+    exc_raw: String,
+    vals: HashSet<String>,
+    val_exclude: bool,
+}
+
+impl ColFilter {
+    fn active(&self) -> bool {
+        !self.inc.is_empty() || !self.exc.is_empty() || !self.vals.is_empty()
+    }
+    fn ok(&self, c: &str) -> bool {
+        (self.inc.is_empty() || self.inc.iter().any(|t| has(c, t)))
+            && !self.exc.iter().any(|t| has(c, t))
+            && (self.vals.is_empty() || self.vals.contains(c) != self.val_exclude)
+    }
+}
+
 #[derive(Clone, Default)]
 struct Filter {
     gen: Vec<String>,
-    not: Vec<String>,
-    req: String,
-    tpl: String,
-    san: String,
     ef: Option<f64>,
     et: Option<f64>,
     xf: Option<f64>,
     xt: Option<f64>,
+}
+
+struct Fp {
+    col: usize,
+    distinct: Vec<(String, usize)>,
+    shown: Vec<String>,
 }
 
 #[derive(Default)]
@@ -39,17 +71,28 @@ struct State {
     stores: [Store; 2],
     sort: (usize, bool), // (column, ascending); default Request ID descending
     filter: Filter,
+    colf: [[ColFilter; NC]; 2],
+    fp: Option<Fp>,
     server: String,
     msg: String,
-    sans_loading: bool,
     cas: Vec<String>,
+    started: Option<Instant>,
+    progress: f32,
+    sans_loading: bool,
+    sans_pending: usize,
+    sans_done: usize,
+    sans_total: usize,
+    san_map: HashMap<i64, String>,
+    san_err: Option<String>,
 }
 
 enum Msg {
     Batch(usize, Vec<Row>),
     Done(usize, Result<(), String>),
-    Sans(Result<HashMap<i64, String>, String>),
+    SanProgress(usize),
+    SanPart(Result<HashMap<i64, String>, String>),
     Cas(Result<Vec<String>, String>),
+    Info(String),
 }
 
 struct RowsModel {
@@ -68,7 +111,7 @@ impl Model for RowsModel {
         let st = &s.stores[s.tab];
         let r = &st.rows[*st.view.get(i)?];
         let g = |k: usize| SharedString::from(r.c[k].as_str());
-        Some(RowData { c0: g(0), c1: g(1), c2: g(2), c3: g(3), c4: g(4), c5: g(5), c6: g(6), c7: g(7) })
+        Some(RowData { c0: g(0), c1: g(1), c2: g(2), c3: g(3), c4: g(4), c5: g(5), c6: g(6), c7: g(7), c8: g(8) })
     }
     fn model_tracker(&self) -> &dyn ModelTracker {
         &self.n
@@ -84,16 +127,13 @@ fn has(h: &str, n: &str) -> bool {
         }
 }
 
-fn matches(r: &Row, f: &Filter, tab: usize) -> bool {
-    has(&r.c[1], &f.req)
-        && has(&r.c[2], &f.tpl)
-        && (tab != 0 || has(&r.c[7], &f.san))
-        && f.ef.map_or(true, |v| r.d3 >= v)
+fn matches(r: &Row, f: &Filter, cf: &[ColFilter; NC]) -> bool {
+    f.ef.map_or(true, |v| r.d3 >= v)
         && f.et.map_or(true, |v| r.d3 < v)
         && f.xf.map_or(true, |v| r.d4 >= v)
         && f.xt.map_or(true, |v| r.d4 < v)
         && f.gen.iter().all(|t| r.c.iter().any(|c| has(c, t)))
-        && !f.not.iter().any(|t| r.c.iter().any(|c| has(c, t)))
+        && cf.iter().enumerate().all(|(i, c)| !c.active() || c.ok(&r.c[i]))
 }
 
 fn ci(a: &str, b: &str) -> Ordering {
@@ -102,9 +142,10 @@ fn ci(a: &str, b: &str) -> Ordering {
 
 fn refresh(s: &mut State) {
     let (f, tab, (col, asc)) = (s.filter.clone(), s.tab, s.sort);
+    let cf = s.colf[tab].clone();
     let st = &mut s.stores[tab];
     let rows = &st.rows;
-    let mut view: Vec<usize> = (0..rows.len()).filter(|&i| matches(&rows[i], &f, tab)).collect();
+    let mut view: Vec<usize> = (0..rows.len()).filter(|&i| matches(&rows[i], &f, &cf)).collect();
     view.sort_by(|&a, &b| {
         let (a, b) = (&rows[a], &rows[b]);
         let o = match col {
@@ -118,17 +159,58 @@ fn refresh(s: &mut State) {
     st.view = view;
 }
 
+fn dur(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 60 { format!("{}m {:02}s", s / 60, s % 60) } else { format!("{s}s") }
+}
+
 fn sync(ui: &MainWindow, s: &State) {
     let st = &s.stores[s.tab];
-    ui.set_busy(s.stores.iter().any(|x| x.loading) || s.sans_loading);
+    let loading = s.stores.iter().any(|x| x.loading);
+    ui.set_busy(loading || s.sans_loading);
+    ui.set_indeterminate(loading);
+    ui.set_progress(if s.sans_loading { s.progress } else { -1.0 });
     ui.set_tab(s.tab as i32);
     ui.set_sort_col(s.sort.0 as i32);
     ui.set_sort_asc(s.sort.1);
     ui.set_sans_loaded(s.stores[0].sans);
     let h: Vec<SharedString> = HEADERS[s.tab].iter().map(|x| SharedString::from(*x)).collect();
     ui.set_headers(ModelRc::from(Rc::new(VecModel::from(h))));
+    let cf: Vec<bool> = s.colf[s.tab].iter().map(|c| c.active()).collect();
+    ui.set_col_filtered(ModelRc::from(Rc::new(VecModel::from(cf))));
     ui.set_count(format!("{} of {} shown", st.view.len(), st.rows.len()).into());
     ui.set_status(s.msg.as_str().into());
+}
+
+fn reapply(ui: &MainWindow, st: &Rc<RefCell<State>>, model: &RowsModel) {
+    let mut s = st.borrow_mut();
+    refresh(&mut s);
+    sync(ui, &s);
+    drop(s);
+    ui.set_sel_row(-1);
+    model.n.reset();
+}
+
+/// Rebuilds the value list of the open filter panel.
+fn fp_list(ui: &MainWindow, st: &Rc<RefCell<State>>) {
+    let mut g = st.borrow_mut();
+    let s = &mut *g;
+    let Some(fp) = s.fp.as_mut() else { return };
+    let q = ui.get_fp_vsearch().to_lowercase();
+    let cf = &s.colf[s.tab][fp.col];
+    let hits: Vec<&(String, usize)> = fp.distinct.iter().filter(|(v, _)| has(v, &q)).collect();
+    let n = hits.len();
+    let top: Vec<(String, usize)> = hits.into_iter().take(500).cloned().collect();
+    let vals: Vec<ValRow> =
+        top.iter().map(|(v, c)| ValRow { text: v.as_str().into(), count: *c as i32, checked: cf.vals.contains(v) }).collect();
+    fp.shown = top.into_iter().map(|x| x.0).collect();
+    ui.set_fp_vals(ModelRc::from(Rc::new(VecModel::from(vals))));
+    let more = if n > 500 { " (first 500 shown)" } else { "" };
+    ui.set_fp_info(format!("{} matching of {} distinct values{more}", n, fp.distinct.len()).into());
+}
+
+fn terms(s: &str) -> Vec<String> {
+    s.to_lowercase().split([',', ';']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
 }
 
 fn csv(c: &str) -> String {
@@ -137,18 +219,37 @@ fn csv(c: &str) -> String {
 
 fn main() {
     let ui = MainWindow::new().unwrap();
-    let st = Rc::new(RefCell::new(State { sort: (0, false), ..Default::default() }));
+    let st = Rc::new(RefCell::new(State { sort: (0, false), progress: -1.0, ..Default::default() }));
     let model = Rc::new(RowsModel { st: st.clone(), n: ModelNotify::default() });
     ui.set_rows(ModelRc::from(model.clone()));
     sync(&ui, &st.borrow());
     let (tx, rx) = mpsc::channel::<Msg>();
 
-    let widths = Rc::new(VecModel::from(vec![80.0f32, 150.0, 200.0, 120.0, 120.0, 190.0, 250.0, 300.0]));
+    // ---- column widths ----
+    let widths = Rc::new(VecModel::from(vec![80.0f32, 150.0, 190.0, 120.0, 120.0, 190.0, 260.0, 250.0, 300.0]));
     ui.set_widths(ModelRc::from(widths.clone()));
-    ui.on_resize(move |k, d| {
-        let k = k as usize;
-        widths.set_row_data(k, (widths.row_data(k).unwrap_or(100.0) + d).max(40.0));
+    ui.on_resize({
+        let widths = widths.clone();
+        move |k, d| {
+            let k = k as usize;
+            widths.set_row_data(k, (widths.row_data(k).unwrap_or(100.0) + d).max(40.0));
+        }
     });
+    ui.on_autofit({
+        let (st, widths) = (st.clone(), widths.clone());
+        move |k| {
+            let k = k as usize;
+            let s = st.borrow();
+            let store = &s.stores[s.tab];
+            let mut m = HEADERS[s.tab][k].chars().count() + 5;
+            for &i in &store.view {
+                m = m.max(store.rows[i].c[k].chars().count());
+            }
+            widths.set_row_data(k, (m as f32 * 6.6 + 30.0).clamp(50.0, 800.0));
+        }
+    });
+
+    // ---- CA discovery ----
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -165,6 +266,7 @@ fn main() {
         }
     });
 
+    // ---- loading ----
     ui.on_load({
         let (st, tx, w, model) = (st.clone(), tx.clone(), ui.as_weak(), model.clone());
         move |server| {
@@ -172,7 +274,7 @@ fn main() {
             let server = server.trim().to_string();
             let mut s = st.borrow_mut();
             if server.is_empty() {
-                s.msg = "Enter the CA as server\\CA name".into();
+                s.msg = "Select or enter the CA as server\\CA name".into();
                 return sync(&ui, &s);
             }
             let tab = s.tab;
@@ -180,6 +282,7 @@ fn main() {
                 return;
             }
             s.server = server.clone();
+            s.started = Some(Instant::now());
             let store = &mut s.stores[tab];
             store.rows.clear();
             store.view.clear();
@@ -204,36 +307,60 @@ fn main() {
         move || {
             let ui = w.upgrade().unwrap();
             let mut s = st.borrow_mut();
-            if s.server.is_empty() || s.sans_loading || s.stores[0].rows.is_empty() {
+            let rows = &s.stores[0].rows;
+            if s.server.is_empty() || s.sans_loading || rows.is_empty() {
                 s.msg = "Load issued certificates first".into();
                 return sync(&ui, &s);
             }
+            let lo = rows.iter().map(|r| r.id).min().unwrap_or(0);
+            let hi = rows.iter().map(|r| r.id).max().unwrap_or(0);
+            let total = rows.len();
+            let n = (total / 2000 + 1).min(8) as i64;
+            let chunk = (hi - lo) / n + 1;
             s.sans_loading = true;
-            s.msg = "Scanning extensions for SANs… this can take several minutes".into();
+            s.sans_pending = n as usize;
+            s.sans_done = 0;
+            s.sans_total = total;
+            s.san_map.clear();
+            s.san_err = None;
+            s.progress = 0.0;
+            s.started = Some(Instant::now());
+            s.msg = format!("Scanning SANs with {n} parallel connections… 0 / {total}");
             sync(&ui, &s);
-            let (server, tx) = (s.server.clone(), tx.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(Msg::Sans(ca::load_sans(&server)));
-            });
+            let server = s.server.clone();
+            drop(s);
+            for k in 0..n {
+                let (a, b) = ((lo + k * chunk) as i32, (hi.min(lo + (k + 1) * chunk - 1)) as i32);
+                let (tx, server) = (tx.clone(), server.clone());
+                std::thread::spawn(move || {
+                    let txp = tx.clone();
+                    let r = ca::load_sans(&server, a, b, |d| {
+                        let _ = txp.send(Msg::SanProgress(d));
+                    });
+                    let _ = tx.send(Msg::SanPart(r));
+                });
+            }
         }
     });
 
+    // ---- tabs, sorting, filters ----
     ui.on_set_tab({
         let (st, w, model) = (st.clone(), ui.as_weak(), model.clone());
         move |t| {
             let ui = w.upgrade().unwrap();
-            let mut s = st.borrow_mut();
-            if s.tab == t as usize {
-                return;
+            {
+                let mut s = st.borrow_mut();
+                if s.tab == t as usize {
+                    return;
+                }
+                s.tab = t as usize;
+                s.fp = None;
+                if s.tab == 1 && s.sort.0 == 4 {
+                    s.sort = (0, false);
+                }
             }
-            s.tab = t as usize;
-            if s.tab == 1 && s.sort.0 == 4 {
-                s.sort = (0, false);
-            }
-            refresh(&mut s);
-            sync(&ui, &s);
-            drop(s);
-            model.n.reset();
+            ui.set_fp_col(-1);
+            reapply(&ui, &st, &model);
         }
     });
 
@@ -241,39 +368,170 @@ fn main() {
         let (st, w, model) = (st.clone(), ui.as_weak(), model.clone());
         move |c| {
             let ui = w.upgrade().unwrap();
-            let mut s = st.borrow_mut();
-            let c = c as usize;
-            s.sort = if s.sort.0 == c { (c, !s.sort.1) } else { (c, c != 0 && c != 3 && c != 4) };
-            refresh(&mut s);
-            sync(&ui, &s);
-            drop(s);
-            model.n.reset();
+            {
+                let mut s = st.borrow_mut();
+                let c = c as usize;
+                s.sort = if s.sort.0 == c { (c, !s.sort.1) } else { (c, c != 0 && c != 3 && c != 4) };
+            }
+            reapply(&ui, &st, &model);
         }
     });
 
     ui.on_filters_changed({
         let (st, w, model) = (st.clone(), ui.as_weak(), model.clone());
-        move |g, r, t, sn, ef, et, xf, xt, nt| {
+        move |g, ef, et, xf, xt| {
             let ui = w.upgrade().unwrap();
-            let mut s = st.borrow_mut();
-            s.filter = Filter {
+            st.borrow_mut().filter = Filter {
                 gen: g.to_lowercase().split_whitespace().map(String::from).collect(),
-                not: nt.to_lowercase().split([',', ';']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
-                req: r.trim().to_lowercase(),
-                tpl: t.trim().to_lowercase(),
-                san: sn.trim().to_lowercase(),
                 ef: ca::parse_date(&ef),
                 et: ca::parse_date(&et).map(|d| d + 1.0),
                 xf: ca::parse_date(&xf),
                 xt: ca::parse_date(&xt).map(|d| d + 1.0),
             };
-            refresh(&mut s);
-            sync(&ui, &s);
-            drop(s);
-            model.n.reset();
+            reapply(&ui, &st, &model);
         }
     });
 
+    // ---- column filter panel ----
+    ui.on_open_filter({
+        let (st, w) = (st.clone(), ui.as_weak());
+        move |col| {
+            let ui = w.upgrade().unwrap();
+            let col = col as usize;
+            {
+                let mut s = st.borrow_mut();
+                let mut m: HashMap<&str, usize> = HashMap::new();
+                for r in &s.stores[s.tab].rows {
+                    *m.entry(r.c[col].as_str()).or_default() += 1;
+                }
+                let mut distinct: Vec<(String, usize)> = m.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+                distinct.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let cf = s.colf[s.tab][col].clone();
+                ui.set_fp_title(HEADERS[s.tab][col].into());
+                ui.set_fp_inc(cf.inc_raw.as_str().into());
+                ui.set_fp_exc(cf.exc_raw.as_str().into());
+                ui.set_fp_exclude(cf.val_exclude);
+                ui.set_fp_vsearch("".into());
+                s.fp = Some(Fp { col, distinct, shown: vec![] });
+            }
+            ui.set_fp_col(col as i32);
+            fp_list(&ui, &st);
+        }
+    });
+    ui.on_close_filter({
+        let (st, w) = (st.clone(), ui.as_weak());
+        move || {
+            st.borrow_mut().fp = None;
+            w.upgrade().unwrap().set_fp_col(-1);
+        }
+    });
+    ui.on_fp_changed({
+        let (st, w, model) = (st.clone(), ui.as_weak(), model.clone());
+        move || {
+            let ui = w.upgrade().unwrap();
+            {
+                let mut g = st.borrow_mut();
+                let s = &mut *g;
+                let Some(fp) = &s.fp else { return };
+                let c = &mut s.colf[s.tab][fp.col];
+                c.inc_raw = ui.get_fp_inc().to_string();
+                c.exc_raw = ui.get_fp_exc().to_string();
+                c.inc = terms(&c.inc_raw);
+                c.exc = terms(&c.exc_raw);
+                c.val_exclude = ui.get_fp_exclude();
+            }
+            reapply(&ui, &st, &model);
+            fp_list(&ui, &st);
+        }
+    });
+    ui.on_fp_toggle({
+        let (st, w, model) = (st.clone(), ui.as_weak(), model.clone());
+        move |i, on| {
+            let ui = w.upgrade().unwrap();
+            {
+                let mut g = st.borrow_mut();
+                let s = &mut *g;
+                let Some(fp) = &s.fp else { return };
+                let Some(v) = fp.shown.get(i as usize) else { return };
+                let c = &mut s.colf[s.tab][fp.col];
+                if on { c.vals.insert(v.clone()); } else { c.vals.remove(v); }
+            }
+            reapply(&ui, &st, &model);
+        }
+    });
+    ui.on_fp_select_shown({
+        let (st, w, model) = (st.clone(), ui.as_weak(), model.clone());
+        move || {
+            let ui = w.upgrade().unwrap();
+            {
+                let mut g = st.borrow_mut();
+                let s = &mut *g;
+                let Some(fp) = &s.fp else { return };
+                s.colf[s.tab][fp.col].vals.extend(fp.shown.iter().cloned());
+            }
+            reapply(&ui, &st, &model);
+            fp_list(&ui, &st);
+        }
+    });
+    ui.on_fp_clear({
+        let (st, w, model) = (st.clone(), ui.as_weak(), model.clone());
+        move || {
+            let ui = w.upgrade().unwrap();
+            {
+                let mut g = st.borrow_mut();
+                let s = &mut *g;
+                let Some(fp) = &s.fp else { return };
+                s.colf[s.tab][fp.col] = ColFilter::default();
+            }
+            ui.set_fp_inc("".into());
+            ui.set_fp_exc("".into());
+            ui.set_fp_exclude(false);
+            reapply(&ui, &st, &model);
+            fp_list(&ui, &st);
+        }
+    });
+
+    // ---- open certificate ----
+    ui.on_open_cert({
+        let (st, tx, w) = (st.clone(), tx.clone(), ui.as_weak());
+        move |i| {
+            let ui = w.upgrade().unwrap();
+            let mut s = st.borrow_mut();
+            if s.tab != 0 {
+                s.msg = "Failed requests have no certificate".into();
+                return sync(&ui, &s);
+            }
+            let store = &s.stores[0];
+            let Some(id) = store.view.get(i.max(0) as usize).map(|&r| store.rows[r].id) else { return };
+            let server = s.server.clone();
+            s.msg = format!("Opening certificate {id}…");
+            sync(&ui, &s);
+            drop(s);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let m = match ca::fetch_cert(&server, id) {
+                    Ok(der) => {
+                        let p = std::env::temp_dir().join(format!("certbrowser-{id}.cer"));
+                        match std::fs::write(&p, der) {
+                            Ok(()) => match std::process::Command::new("rundll32.exe")
+                                .arg("cryptext.dll,CryptExtOpenCER")
+                                .arg(&p)
+                                .spawn()
+                            {
+                                Ok(_) => format!("Opened certificate {id}"),
+                                Err(e) => format!("Cannot start viewer: {e}"),
+                            },
+                            Err(e) => format!("Cannot write {}: {e}", p.display()),
+                        }
+                    }
+                    Err(e) => format!("Open failed: {e}"),
+                };
+                let _ = tx.send(Msg::Info(m));
+            });
+        }
+    });
+
+    // ---- export ----
     ui.on_export_csv({
         let (st, w) = (st.clone(), ui.as_weak());
         move || {
@@ -315,9 +573,11 @@ fn main() {
         while let Ok(m) = rx.try_recv() {
             changed = true;
             let mut s = st2.borrow_mut();
+            let el = s.started.map(|t| t.elapsed()).unwrap_or_default();
             match m {
                 Msg::Batch(t, rows) => {
                     let (f, tab) = (s.filter.clone(), s.tab);
+                    let cf = s.colf[t].clone();
                     let default_sort = s.sort == (0, false);
                     let store = &mut s.stores[t];
                     let base = store.rows.len();
@@ -326,13 +586,13 @@ fn main() {
                     if default_sort {
                         // server order == default sort: append without re-sorting
                         for i in base..store.rows.len() {
-                            if matches(&store.rows[i], &f, t) {
+                            if matches(&store.rows[i], &f, &cf) {
                                 store.view.push(i);
                             }
                         }
                     }
                     let added = store.view.len() - before;
-                    s.msg = format!("Loading… {} rows", s.stores[t].rows.len());
+                    s.msg = format!("Loading… {} rows · {}", s.stores[t].rows.len(), dur(el));
                     drop(s);
                     if t == tab && added > 0 {
                         model2.n.row_added(before, added);
@@ -341,7 +601,7 @@ fn main() {
                 Msg::Done(t, res) => {
                     s.stores[t].loading = false;
                     s.msg = match res {
-                        Ok(()) => format!("Loaded {} rows", s.stores[t].rows.len()),
+                        Ok(()) => format!("Loaded {} rows in {}", s.stores[t].rows.len(), dur(el)),
                         Err(e) => format!("Error: {e}"),
                     };
                     if t == s.tab {
@@ -350,6 +610,49 @@ fn main() {
                         model2.n.reset();
                     }
                 }
+                Msg::SanProgress(d) => {
+                    s.sans_done += d;
+                    let (done, total) = (s.sans_done, s.sans_total.max(1));
+                    s.progress = (done as f32 / total as f32).min(1.0);
+                    let eta = if done > 0 { el.mul_f64((total.saturating_sub(done)) as f64 / done as f64) } else { Duration::ZERO };
+                    s.msg = format!(
+                        "Scanning SANs… {done} / {total} ({}%) · {} elapsed · ~{} left",
+                        (s.progress * 100.0) as u32,
+                        dur(el),
+                        dur(eta)
+                    );
+                }
+                Msg::SanPart(res) => {
+                    s.sans_pending = s.sans_pending.saturating_sub(1);
+                    match res {
+                        Ok(m) => s.san_map.extend(m),
+                        Err(e) => {
+                            s.san_err.get_or_insert(e);
+                        }
+                    }
+                    if s.sans_pending == 0 {
+                        s.sans_loading = false;
+                        s.progress = -1.0;
+                        if let Some(e) = s.san_err.take() {
+                            s.msg = format!("SAN scan failed: {e}");
+                        } else {
+                            let map = std::mem::take(&mut s.san_map);
+                            for r in s.stores[0].rows.iter_mut() {
+                                if let Some(x) = map.get(&r.id) {
+                                    r.c[8] = x.clone();
+                                }
+                            }
+                            s.stores[0].sans = true;
+                            s.msg = format!("SANs found for {} certificates in {}", map.len(), dur(el));
+                            if s.tab == 0 {
+                                refresh(&mut s);
+                                drop(s);
+                                model2.n.reset();
+                            }
+                        }
+                    }
+                }
+                Msg::Info(m) => s.msg = m,
                 Msg::Cas(res) => {
                     if let Ok(v) = res {
                         if !v.is_empty() {
@@ -364,26 +667,6 @@ fn main() {
                             ui.set_ca_index(0);
                             s.cas = v;
                         }
-                    }
-                }
-                Msg::Sans(res) => {
-                    s.sans_loading = false;
-                    match res {
-                        Ok(map) => {
-                            for r in s.stores[0].rows.iter_mut() {
-                                if let Some(x) = map.get(&r.id) {
-                                    r.c[7] = x.clone();
-                                }
-                            }
-                            s.stores[0].sans = true;
-                            s.msg = format!("SANs found for {} certificates", map.len());
-                            if s.tab == 0 {
-                                refresh(&mut s);
-                                drop(s);
-                                model2.n.reset();
-                            }
-                        }
-                        Err(e) => s.msg = format!("SAN scan failed: {e}"),
                     }
                 }
             }

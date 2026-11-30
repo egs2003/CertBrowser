@@ -95,7 +95,7 @@ component TabButton inherits Rectangle {
 component Field inherits VerticalLayout {
     in property <string> label;
     in property <string> hint;
-    out property <string> value: edit.text;
+    in-out property <string> value <=> edit.text;
     callback edited;
     spacing: 4px;
     Text { text: root.label; font-size: 11px; color: Theme.muted; }
@@ -198,6 +198,7 @@ export component MainWindow inherits Window {
     callback open-cert(int);
     callback filters-changed(string, string, string);
     callback open-filter(int);
+    callback clear-filters();
     callback close-filter();
     callback fp-changed();
     callback fp-search();
@@ -267,6 +268,18 @@ export component MainWindow inherits Window {
                 f-gen := Field { label: "Search (all columns, words are combined with AND)"; hint: "words, ID, hash, SAN…"; edited => { root.emit-filters(); } }
                 f-ef := Field { label: "Valid from (on or after)"; hint: "YYYY-MM-DD or DD.MM.YYYY"; width: 170px; edited => { root.emit-filters(); } }
                 f-xt := Field { label: "Valid until (on or before)"; hint: "YYYY-MM-DD or DD.MM.YYYY"; width: 170px; edited => { root.emit-filters(); } }
+                VerticalLayout {
+                    alignment: end;
+                    Button {
+                        text: "Clear all filters";
+                        clicked => {
+                            f-gen.value = "";
+                            f-ef.value = "";
+                            f-xt.value = "";
+                            root.clear-filters();
+                        }
+                    }
+                }
             }
         }
 

@@ -207,12 +207,16 @@ fn fp_list(ui: &MainWindow, st: &Rc<RefCell<State>>) {
             m.entry(v.to_lowercase()).or_insert((v, 0)).1 += 1;
         }
     }
+    for k in &own.vals {
+        m.entry(k.clone()).or_insert((k.as_str(), 0)); // keep selected values listed even if currently filtered out
+    }
     let mut all: Vec<(String, &str, usize)> = m.into_iter().map(|(k, (d, c))| (k, d, c)).collect();
     if col == 0 {
         all.sort_by_key(|x| x.0.parse::<i64>().unwrap_or(0));
     } else {
         all.sort_by(|a, b| a.0.cmp(&b.0));
     }
+    all.sort_by_key(|x| !own.vals.contains(&x.0)); // selected values first (stable)
     let q = ui.get_fp_vsearch().to_lowercase();
     let hits: Vec<&(String, &str, usize)> = all.iter().filter(|x| has(&x.0, &q)).collect();
     let n = hits.len();
@@ -452,6 +456,21 @@ fn main() {
                 ef: ca::parse_date(&ef),
                 xt: ca::parse_date(&xt).map(|d| d + 1.0),
             };
+            reapply(&ui, &st, &model);
+        }
+    });
+
+    ui.on_clear_filters({
+        let (st, w, model) = (st.clone(), ui.as_weak(), model.clone());
+        move || {
+            let ui = w.upgrade().unwrap();
+            {
+                let mut s = st.borrow_mut();
+                s.filter = Filter::default();
+                s.colf = Default::default();
+                s.fp = None;
+            }
+            ui.set_fp_col(-1);
             reapply(&ui, &st, &model);
         }
     });

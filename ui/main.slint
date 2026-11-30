@@ -12,7 +12,8 @@ global Theme {
     out property <color> text: #1f2430;
     out property <color> muted: #6b7280;
     out property <color> accent: #2563eb;
-    out property <color> hover: #e8eefc;
+    out property <color> hover: #eef3fd;
+    out property <color> select: #d3e1fb;
 }
 
 component Cell inherits Text {
@@ -109,16 +110,18 @@ component CertRow inherits Rectangle {
     in property <RowData> d;
     in property <int> idx;
     in property <bool> selected;
+    in property <bool> hovered-row;
     in property <bool> revoked-tab;
     in property <[length]> widths;
     callback clicked;
     callback activated;
+    callback hovered;
     callback open-cert;
     height: 28px;
-    background: root.selected ? Theme.hover : (mod(root.idx, 2) == 0 ? Theme.surface : Theme.alt);
+    background: root.selected ? Theme.select : (root.hovered-row ? Theme.hover : (mod(root.idx, 2) == 0 ? Theme.surface : Theme.alt));
     ctx := ContextMenuArea {
         Menu {
-            MenuItem { title: "Open certificate"; activated => { root.open-cert(); } }
+            MenuItem { title: "Open certificate"; activated => { root.clicked(); root.open-cert(); } }
             if !root.revoked-tab: MenuSeparator { }
             if !root.revoked-tab: MenuItem { title: "Revoke certificate… (coming soon)"; enabled: false; }
         }
@@ -140,6 +143,11 @@ component CertRow inherits Rectangle {
     TouchArea {
         clicked => { root.clicked(); }
         double-clicked => { root.activated(); }
+        changed has-hover => {
+            if (self.has-hover) {
+                root.hovered();
+            }
+        }
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down) {
                 root.clicked();
@@ -179,6 +187,7 @@ export component MainWindow inherits Window {
     in property <[bool]> col-filtered;
     in property <[RowData]> rows;
     in-out property <int> sel-row: -1;
+    in-out property <int> hover-row: -1;
 
     // column filter panel
     in property <int> fp-col: -1;
@@ -325,6 +334,8 @@ export component MainWindow inherits Window {
                             widths: root.widths;
                             selected: root.sel-row == i;
                             revoked-tab: root.tab == 1;
+                            hovered-row: root.hover-row == i;
+                            hovered => { root.hover-row = i; }
                             clicked => { root.sel-row = i; }
                             activated => { root.open-cert(i); }
                             open-cert => { root.sel-row = i; root.open-cert(i); }

@@ -188,6 +188,7 @@ fn reapply(ui: &MainWindow, st: &Rc<RefCell<State>>, model: &RowsModel) {
     sync(ui, &s);
     drop(s);
     ui.set_sel_row(-1);
+    ui.set_hover_row(-1);
     model.n.reset();
 }
 

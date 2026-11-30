@@ -173,8 +173,8 @@ mod imp {
     fn vi(x: i32) -> VARIANT {
         unsafe {
             let mut v: VARIANT = zeroed();
-            v.Anonymous.Anonymous.vt = VT_I4;
-            v.Anonymous.Anonymous.Anonymous.lVal = x;
+            (*v.Anonymous.Anonymous).vt = VT_I4;
+            (*v.Anonymous.Anonymous).Anonymous.lVal = x;
             v
         }
     }
@@ -182,8 +182,8 @@ mod imp {
     fn vs(s: &str) -> VARIANT {
         unsafe {
             let mut v: VARIANT = zeroed();
-            v.Anonymous.Anonymous.vt = VT_BSTR;
-            v.Anonymous.Anonymous.Anonymous.bstrVal = ManuallyDrop::new(BSTR::from(s)); // freed at process end
+            (*v.Anonymous.Anonymous).vt = VT_BSTR;
+            (*v.Anonymous.Anonymous).Anonymous.bstrVal = ManuallyDrop::new(BSTR::from(s)); // freed at process end
             v
         }
     }
@@ -191,7 +191,7 @@ mod imp {
     fn val(cv: &IEnumCERTVIEWCOLUMN, flags: i32) -> Val {
         unsafe {
             let mut v: VARIANT = zeroed();
-            if cv.GetValue(flags, &mut v).is_err() {
+            if cv.GetValue(ENUM_CERT_COLUMN_VALUE_FLAGS(flags), &mut v).is_err() {
                 return Val::N;
             }
             let a = &v.Anonymous.Anonymous;
@@ -243,7 +243,7 @@ mod imp {
     }
 
     fn restrict(v: &ICertView2, col: i32, op: i32, sort: i32, val: VARIANT) -> Result<(), String> {
-        unsafe { v.SetRestriction(col, op, sort, &val).map_err(es) }
+        unsafe { v.SetRestriction(CERT_VIEW_COLUMN_INDEX(col), CERT_VIEW_SEEK_OPERATOR_FLAGS(op), sort, &val).map_err(es) }
     }
 
     pub fn load(server: &str, kind: Kind, mut sink: impl FnMut(Vec<Row>)) -> Result<(), String> {

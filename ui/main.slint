@@ -160,7 +160,7 @@ export component MainWindow inherits Window {
     in property <bool> busy;
     in property <bool> indeterminate;
     in property <float> progress: -1;
-    in property <bool> sans-loaded;
+    in property <string> san-text;
     in property <int> tab;
     in property <int> sort-col;
     in property <bool> sort-asc;
@@ -197,7 +197,7 @@ export component MainWindow inherits Window {
     callback fp-select-shown();
     callback fp-clear();
 
-    property <length> total: root.widths[0] + root.widths[1] + root.widths[2] + root.widths[3] + root.widths[4] + root.widths[5] + root.widths[6] + root.widths[7] + root.widths[8] + root.widths[9] + 40px;
+    property <length> total: root.widths[0] + root.widths[1] + root.widths[2] + root.widths[3] + root.widths[4] + root.widths[5] + root.widths[6] + root.widths[7] + root.widths[8] + root.widths[9] + 130px;
 
     pure function col-x(k: int) -> length {
         return 26px + sv.viewport-x + (k > 0 ? root.widths[0] : 0px) + (k > 1 ? root.widths[1] : 0px) + (k > 2 ? root.widths[2] : 0px)
@@ -236,12 +236,12 @@ export component MainWindow inherits Window {
             TabButton { text: "Revoked Certificates"; active: root.tab == 1; clicked => { root.set-tab(1); } }
             Rectangle { }
             if root.tab == 0: Text {
-                text: root.sans-loaded ? "SANs loaded" : "SAN search needs a separate scan of all certificates. This can take several minutes.";
+                text: root.san-text;
                 font-size: 11px;
                 color: Theme.muted;
                 vertical-alignment: center;
             }
-            if root.tab == 0: Button { text: "Load SANs (slow)"; enabled: !root.busy && !root.sans-loaded; clicked => { root.load-sans(); } }
+            if root.tab == 0: Button { text: "Load SANs of shown rows (slow)"; enabled: !root.busy; clicked => { root.load-sans(); } }
         }
 
         Rectangle {

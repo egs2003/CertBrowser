@@ -25,7 +25,6 @@ struct Store {
     rows: Vec<Row>,
     view: Vec<usize>,
     loading: bool,
-    sans: bool,
 }
 
 /// Per-column filter: text (contains any / contains none) and exact-value selection.
@@ -80,6 +79,7 @@ struct State {
     sans_done: usize,
     sans_total: usize,
     san_map: HashMap<i64, String>,
+    san_loaded: HashSet<i64>,
     san_err: Option<String>,
 }
 
@@ -167,7 +167,10 @@ fn sync(ui: &MainWindow, s: &State) {
     ui.set_tab(s.tab as i32);
     ui.set_sort_col(s.sort.0 as i32);
     ui.set_sort_asc(s.sort.1);
-    ui.set_sans_loaded(s.stores[0].sans);
+    let n = s.san_loaded.len();
+    ui.set_san_text(
+        if n == 0 { "SAN search needs a separate scan of the shown certificates. This can take several minutes.".into() } else { format!("SANs loaded for {n} certificates") }.into(),
+    );
     let h: Vec<SharedString> = HEADERS[s.tab].iter().map(|x| SharedString::from(*x)).collect();
     ui.set_headers(ModelRc::from(Rc::new(VecModel::from(h))));
     let cf: Vec<bool> = s.colf[s.tab].iter().map(|c| c.active()).collect();
@@ -302,8 +305,10 @@ fn main() {
             store.rows.clear();
             store.view.clear();
             store.loading = true;
-            store.sans = false;
             s.msg = "Loading…".into();
+            if tab == 0 {
+                s.san_loaded.clear();
+            }
             sync(&ui, &s);
             drop(s);
             model.n.reset();
@@ -322,14 +327,21 @@ fn main() {
         move || {
             let ui = w.upgrade().unwrap();
             let mut s = st.borrow_mut();
-            let rows = &s.stores[0].rows;
-            if s.server.is_empty() || s.sans_loading || rows.is_empty() {
+            if s.server.is_empty() || s.sans_loading || s.tab != 0 || s.stores[0].rows.is_empty() {
                 s.msg = "Load issued certificates first".into();
                 return sync(&ui, &s);
             }
-            let lo = rows.iter().map(|r| r.id).min().unwrap_or(0);
-            let hi = rows.iter().map(|r| r.id).max().unwrap_or(0);
-            let total = rows.len();
+            // only the currently shown (filtered) certificates whose SANs are not known yet
+            let st0 = &s.stores[0];
+            let ids: HashSet<i64> =
+                st0.view.iter().map(|&i| st0.rows[i].id).filter(|id| !s.san_loaded.contains(id)).collect();
+            if ids.is_empty() {
+                s.msg = "SANs are already loaded for all shown certificates".into();
+                return sync(&ui, &s);
+            }
+            let lo = *ids.iter().min().unwrap();
+            let hi = *ids.iter().max().unwrap();
+            let total = st0.rows.iter().filter(|r| r.id >= lo && r.id <= hi).count();
             let n = (total / 2000 + 1).min(8) as i64;
             let chunk = (hi - lo) / n + 1;
             s.sans_loading = true;
@@ -340,16 +352,17 @@ fn main() {
             s.san_err = None;
             s.progress = 0.0;
             s.started = Some(Instant::now());
-            s.msg = format!("Scanning SANs with {n} parallel connections… 0 / {total}");
+            s.msg = format!("Reading SANs of {} certificates with {n} parallel connections…", ids.len());
             sync(&ui, &s);
             let server = s.server.clone();
             drop(s);
+            let ids = std::sync::Arc::new(ids);
             for k in 0..n {
                 let (a, b) = ((lo + k * chunk) as i32, (hi.min(lo + (k + 1) * chunk - 1)) as i32);
-                let (tx, server) = (tx.clone(), server.clone());
+                let (tx, server, ids) = (tx.clone(), server.clone(), ids.clone());
                 std::thread::spawn(move || {
                     let txp = tx.clone();
-                    let r = ca::load_sans(&server, a, b, |d| {
+                    let r = ca::load_sans(&server, a, b, &ids, |d| {
                         let _ = txp.send(Msg::SanProgress(d));
                     });
                     let _ = tx.send(Msg::SanPart(r));
@@ -650,8 +663,9 @@ fn main() {
                                     r.c[8] = x.clone();
                                 }
                             }
-                            s.stores[0].sans = true;
-                            s.msg = format!("SANs found for {} certificates in {}", map.len(), dur(el));
+                            let found = map.values().filter(|x| !x.is_empty()).count();
+                            s.san_loaded.extend(map.keys().copied());
+                            s.msg = format!("SANs read for {} certificates ({found} with SAN) in {}", map.len(), dur(el));
                             if s.tab == 0 {
                                 refresh(&mut s);
                                 drop(s);

@@ -426,7 +426,7 @@ mod imp {
     }
 
     /// SANs of issued certificates with RequestID in lo..=hi (parsed from the raw certificate).
-    pub fn load_sans(server: &str, lo: i32, hi: i32, mut progress: impl FnMut(usize)) -> Result<HashMap<i64, String>, String> {
+    pub fn load_sans(server: &str, lo: i32, hi: i32, ids: &std::collections::HashSet<i64>, mut progress: impl FnMut(usize)) -> Result<HashMap<i64, String>, String> {
         let _com = com_init()?;
         let (_c2, v) = open(server)?;
         let id = idx(&v, &["RequestID"]).ok_or("RequestID column not found")?;
@@ -447,16 +447,17 @@ mod imp {
             let cv = unsafe { rows.EnumCertViewColumn().map_err(es)? };
             next_col(&cv)?;
             let Val::I(rid) = val(&cv, 0) else { continue };
-            next_col(&cv)?;
-            if let Val::S(b) = val(&cv, 1) {
-                let san = san_from_cert(&b64(&b));
-                if !san.is_empty() {
-                    map.insert(rid as i64, san);
-                }
-            }
             n += 1;
             if n % 250 == 0 {
                 progress(250);
+            }
+            // the (large) raw certificate is only transferred for wanted rows
+            if !ids.contains(&(rid as i64)) {
+                continue;
+            }
+            next_col(&cv)?;
+            if let Val::S(b) = val(&cv, 1) {
+                map.insert(rid as i64, san_from_cert(&b64(&b)));
             }
         }
         progress(n % 250);
@@ -499,7 +500,7 @@ pub fn list_cas() -> Result<Vec<String>, String> {
     Err("Windows only".into())
 }
 #[cfg(not(windows))]
-pub fn load_sans(_: &str, _: i32, _: i32, _: impl FnMut(usize)) -> Result<HashMap<i64, String>, String> {
+pub fn load_sans(_: &str, _: i32, _: i32, _: &std::collections::HashSet<i64>, _: impl FnMut(usize)) -> Result<HashMap<i64, String>, String> {
     Err("Windows only".into())
 }
 #[cfg(not(windows))]

@@ -113,10 +113,10 @@ export component MainWindow inherits Window {
     callback sort(int);
     callback export-csv();
     callback load-sans();
-    callback filters-changed(string, string, string, string, string, string, string, string);
+    callback filters-changed(string, string, string, string, string, string, string, string, string);
 
     function emit-filters() {
-        root.filters-changed(f-gen.value, f-req.value, f-tpl.value, f-san.value, f-ef.value, f-et.value, f-xf.value, f-xt.value);
+        root.filters-changed(f-gen.value, f-req.value, f-tpl.value, f-san.value, f-ef.value, f-et.value, f-xf.value, f-xt.value, f-not.value);
     }
 
     VerticalLayout {
@@ -158,6 +158,7 @@ export component MainWindow inherits Window {
                 padding: 12px;
                 spacing: 10px;
                 f-gen := Field { label: "Search (all columns)"; hint: "words, ID, hash…"; edited => { root.emit-filters(); } }
+                f-not := Field { label: "Exclude (any column)"; hint: "a, b; separate with , or ;"; edited => { root.emit-filters(); } }
                 f-req := Field { label: "Requester"; hint: "DOMAIN\\user"; edited => { root.emit-filters(); } }
                 f-tpl := Field { label: "Template"; hint: "template name / OID"; edited => { root.emit-filters(); } }
                 f-san := Field { label: root.tab == 0 ? "SAN (after loading)" : "SAN (issued only)"; hint: "dns / ip / upn"; edited => { root.emit-filters(); } }

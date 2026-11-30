@@ -23,6 +23,7 @@ struct Store {
 #[derive(Clone, Default)]
 struct Filter {
     gen: Vec<String>,
+    not: Vec<String>,
     req: String,
     tpl: String,
     san: String,
@@ -90,6 +91,7 @@ fn matches(r: &Row, f: &Filter, tab: usize) -> bool {
         && f.xf.map_or(true, |v| r.d4 >= v)
         && f.xt.map_or(true, |v| r.d4 < v)
         && f.gen.iter().all(|t| r.c.iter().any(|c| has(c, t)))
+        && !f.not.iter().any(|t| r.c.iter().any(|c| has(c, t)))
 }
 
 fn ci(a: &str, b: &str) -> Ordering {
@@ -227,11 +229,12 @@ fn main() {
 
     ui.on_filters_changed({
         let (st, w, model) = (st.clone(), ui.as_weak(), model.clone());
-        move |g, r, t, sn, ef, et, xf, xt| {
+        move |g, r, t, sn, ef, et, xf, xt, nt| {
             let ui = w.upgrade().unwrap();
             let mut s = st.borrow_mut();
             s.filter = Filter {
                 gen: g.to_lowercase().split_whitespace().map(String::from).collect(),
+                not: nt.to_lowercase().split([',', ';']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
                 req: r.trim().to_lowercase(),
                 tpl: t.trim().to_lowercase(),
                 san: sn.trim().to_lowercase(),

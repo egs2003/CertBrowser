@@ -18,10 +18,15 @@ pub struct Row {
 }
 
 pub fn parse_date(s: &str) -> Option<f64> {
-    let mut p = s.trim().split('-');
-    let y: i64 = p.next()?.parse().ok()?;
-    let m: i64 = p.next()?.parse().ok()?;
-    let d: i64 = p.next()?.parse().ok()?;
+    let s = s.trim();
+    let mut p: Vec<&str> = s.split(['-', '.', '/']).collect();
+    if s.contains('.') {
+        p.reverse(); // DD.MM.YYYY
+    }
+    let mut p = p.into_iter();
+    let y: i64 = p.next()?.trim().parse().ok()?;
+    let m: i64 = p.next()?.trim().parse().ok()?;
+    let d: i64 = p.next()?.trim().parse().ok()?;
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }

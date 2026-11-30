@@ -49,7 +49,16 @@ component HeaderCell inherits Rectangle {
         height: parent.height - 14px;
         border-radius: 4px;
         background: root.filtered ? Theme.accent : (fb.has-hover ? Theme.hover : transparent);
-        Text { text: "▾"; font-size: 12px; color: root.filtered ? white : Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+        Path {
+            x: (parent.width - 10px) / 2;
+            y: (parent.height - 9px) / 2;
+            width: 10px;
+            height: 9px;
+            viewbox-width: 10;
+            viewbox-height: 9;
+            commands: "M 0 0 L 10 0 L 6 4.5 L 6 9 L 4 8 L 4 4.5 Z";
+            fill: root.filtered ? white : Theme.muted;
+        }
         fb := TouchArea { clicked => { root.filter-clicked(); } }
     }
     Rectangle {
@@ -178,7 +187,7 @@ export component MainWindow inherits Window {
     callback export-csv();
     callback load-sans();
     callback open-cert(int);
-    callback filters-changed(string, string, string, string, string);
+    callback filters-changed(string, string, string);
     callback open-filter(int);
     callback close-filter();
     callback fp-changed();
@@ -195,7 +204,7 @@ export component MainWindow inherits Window {
     }
 
     function emit-filters() {
-        root.filters-changed(f-gen.value, f-ef.value, f-et.value, f-xf.value, f-xt.value);
+        root.filters-changed(f-gen.value, f-ef.value, f-xt.value);
     }
 
     VerticalLayout {
@@ -243,10 +252,8 @@ export component MainWindow inherits Window {
                 padding: 12px;
                 spacing: 10px;
                 f-gen := Field { label: "Search (all columns, words are combined with AND)"; hint: "words, ID, hash, SAN…"; edited => { root.emit-filters(); } }
-                f-ef := Field { label: root.tab == 0 ? "Effective from" : "Submitted from"; hint: "YYYY-MM-DD"; width: 120px; edited => { root.emit-filters(); } }
-                f-et := Field { label: root.tab == 0 ? "Effective to" : "Submitted to"; hint: "YYYY-MM-DD"; width: 120px; edited => { root.emit-filters(); } }
-                f-xf := Field { label: "Expires from"; hint: "YYYY-MM-DD"; width: 120px; edited => { root.emit-filters(); } }
-                f-xt := Field { label: "Expires to"; hint: "YYYY-MM-DD"; width: 120px; edited => { root.emit-filters(); } }
+                f-ef := Field { label: root.tab == 0 ? "Valid from (on or after)" : "Submitted (on or after)"; hint: "YYYY-MM-DD or DD.MM.YYYY"; width: 170px; edited => { root.emit-filters(); } }
+                f-xt := Field { label: "Valid until (on or before)"; hint: "YYYY-MM-DD or DD.MM.YYYY"; width: 170px; visible: root.tab == 0; edited => { root.emit-filters(); } }
             }
         }
 
@@ -336,11 +343,39 @@ export component MainWindow inherits Window {
                 LineEdit { text <=> root.fp-exc; placeholder-text: "e.g. test, old"; edited(t) => { root.fp-changed(); } }
                 Text { text: "Values"; font-size: 11px; color: Theme.muted; }
                 LineEdit { text <=> root.fp-vsearch; placeholder-text: "search in values…"; edited(t) => { root.fp-changed(); } }
-                CheckBox { text: "Exclude the checked values instead of showing only them"; checked <=> root.fp-exclude; toggled => { root.fp-changed(); } }
+                Rectangle {
+                    height: 56px;
+                    background: Theme.head;
+                    border-radius: 8px;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 4px;
+                        Text { text: "Checked values below are…"; font-size: 11px; font-weight: 700; color: Theme.muted; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Rectangle {
+                                border-radius: 6px;
+                                background: !root.fp-exclude ? Theme.accent : Theme.surface;
+                                Text { text: "shown (only these)"; font-size: 12px; color: !root.fp-exclude ? white : Theme.text; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.fp-exclude = false; root.fp-changed(); } }
+                            }
+                            Rectangle {
+                                border-radius: 6px;
+                                background: root.fp-exclude ? #dc2626 : Theme.surface;
+                                Text { text: "hidden (exclude)"; font-size: 12px; color: root.fp-exclude ? white : Theme.text; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.fp-exclude = true; root.fp-changed(); } }
+                            }
+                        }
+                    }
+                }
                 ListView {
                     for v[i] in root.fp-vals: Rectangle {
                         height: 26px;
                         CheckBox {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            height: parent.height;
                             text: v.text + "  (" + v.count + ")";
                             checked: v.checked;
                             toggled => { root.fp-toggle(i, self.checked); }

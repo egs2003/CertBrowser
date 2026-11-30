@@ -16,7 +16,7 @@ slint::include_modules!();
 
 const NC: usize = 9;
 const HEADERS: [[&str; NC]; 2] = [
-    ["Request ID", "Requester", "Template", "Effective", "Expiration", "Common Name", "Issued To", "Hash", "SANs"],
+    ["Request ID", "Requester", "Template", "Valid from", "Valid until", "Common Name", "Issued To", "Hash", "SANs"],
     ["Request ID", "Requester", "Template", "Submitted", "Status", "Common Name", "Request DN", "Error code", "Disposition"],
 ];
 
@@ -54,8 +54,6 @@ impl ColFilter {
 struct Filter {
     gen: Vec<String>,
     ef: Option<f64>,
-    et: Option<f64>,
-    xf: Option<f64>,
     xt: Option<f64>,
 }
 
@@ -128,10 +126,7 @@ fn has(h: &str, n: &str) -> bool {
 }
 
 fn matches(r: &Row, f: &Filter, cf: &[ColFilter; NC]) -> bool {
-    f.ef.map_or(true, |v| r.d3 >= v)
-        && f.et.map_or(true, |v| r.d3 < v)
-        && f.xf.map_or(true, |v| r.d4 >= v)
-        && f.xt.map_or(true, |v| r.d4 < v)
+    f.ef.map_or(true, |v| r.d3 >= v) && f.xt.map_or(true, |v| r.d4 < v)
         && f.gen.iter().all(|t| r.c.iter().any(|c| has(c, t)))
         && cf.iter().enumerate().all(|(i, c)| !c.active() || c.ok(&r.c[i]))
 }
@@ -379,13 +374,11 @@ fn main() {
 
     ui.on_filters_changed({
         let (st, w, model) = (st.clone(), ui.as_weak(), model.clone());
-        move |g, ef, et, xf, xt| {
+        move |g, ef, xt| {
             let ui = w.upgrade().unwrap();
             st.borrow_mut().filter = Filter {
                 gen: g.to_lowercase().split_whitespace().map(String::from).collect(),
                 ef: ca::parse_date(&ef),
-                et: ca::parse_date(&et).map(|d| d + 1.0),
-                xf: ca::parse_date(&xf),
                 xt: ca::parse_date(&xt).map(|d| d + 1.0),
             };
             reapply(&ui, &st, &model);

@@ -152,6 +152,7 @@ export component MainWindow inherits Window {
     icon: @image-url("../assets/icon.png");
 
     in-out property <string> server;
+    in-out property <string> limit: "20000";
     in property <[string]> cas;
     in-out property <int> ca-index: 0;
     in property <[length]> widths;
@@ -179,7 +180,7 @@ export component MainWindow inherits Window {
     in-out property <string> fp-vsearch;
     in-out property <bool> fp-exclude;
 
-    callback load(string);
+    callback load(string, string, bool);
     callback ca-selected(int);
     callback resize(int, length);
     callback autofit(int);
@@ -224,9 +225,12 @@ export component MainWindow inherits Window {
             if root.cas.length == 0: LineEdit {
                 text <=> root.server;
                 placeholder-text: "CA server\\CA name, e.g. ca01.corp.local\\Corp-Issuing-CA";
-                accepted(t) => { root.load(t); }
+                accepted(t) => { root.load(root.server, root.limit, false); }
             }
-            Button { text: "Load"; primary: true; enabled: !root.busy; clicked => { root.load(root.server); } }
+            Text { text: "Newest rows:"; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
+            LineEdit { text <=> root.limit; width: 90px; placeholder-text: "all"; accepted(t) => { root.load(root.server, root.limit, false); } }
+            Button { text: "Load"; primary: true; enabled: !root.busy; clicked => { root.load(root.server, root.limit, false); } }
+            Button { text: "Load all"; enabled: !root.busy; clicked => { root.load(root.server, root.limit, true); } }
             Button { text: "Export CSV"; clicked => { root.export-csv(); } }
         }
 

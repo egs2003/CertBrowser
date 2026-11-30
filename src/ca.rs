@@ -337,7 +337,7 @@ mod imp {
         }
     }
 
-    pub fn load(server: &str, kind: Kind, mut sink: impl FnMut(Vec<Row>)) -> Result<(), String> {
+    pub fn load(server: &str, kind: Kind, limit: usize, mut sink: impl FnMut(Vec<Row>)) -> Result<(), String> {
         let (_com, v) = open(server)?;
         let spec: [(&[&str], Ty); 10] = match kind {
             Kind::Issued => [
@@ -385,6 +385,7 @@ mod imp {
         let rows = unsafe { v.OpenView().map_err(es)? };
         let mut batch = Vec::with_capacity(2000);
         let mut tcache = HashMap::new();
+        let mut total = 0usize;
         while next_row(&rows)? >= 0 {
             let cv = unsafe { rows.EnumCertViewColumn().map_err(es)? };
             let mut r = Row::default();
@@ -418,6 +419,10 @@ mod imp {
             if batch.len() >= 2000 {
                 sink(std::mem::replace(&mut batch, Vec::with_capacity(2000)));
             }
+            total += 1;
+            if limit > 0 && total >= limit {
+                break; // newest first, so this keeps the newest `limit` rows
+            }
         }
         if !batch.is_empty() {
             sink(batch);
@@ -439,7 +444,7 @@ mod imp {
         }
         let r = |e: String| format!("restriction: {e}");
         restrict(&v, disp, SEEK_EQ, 0, vi(20)).map_err(r)?;
-        restrict(&v, id, SEEK_GE, 0, vi(lo)).map_err(r)?;
+        restrict(&v, id, SEEK_GE, SORT_DESC, vi(lo)).map_err(r)?; // newest first
         restrict(&v, id, SEEK_LE, 0, vi(hi)).map_err(r)?;
         let rows = unsafe { v.OpenView().map_err(|e| format!("open view: {}", es(e)))? };
         let (mut map, mut n) = (HashMap::new(), 0usize);
@@ -492,7 +497,7 @@ mod imp {
 pub use imp::{fetch_cert, list_cas, load, load_sans};
 
 #[cfg(not(windows))]
-pub fn load(_: &str, _: Kind, _: impl FnMut(Vec<Row>)) -> Result<(), String> {
+pub fn load(_: &str, _: Kind, _: usize, _: impl FnMut(Vec<Row>)) -> Result<(), String> {
     Err("Windows only".into())
 }
 #[cfg(not(windows))]

@@ -80,6 +80,9 @@ struct State {
     sans_total: usize,
     san_map: HashMap<i64, String>,
     san_loaded: HashSet<i64>,
+    load_limit: usize,
+    dirty: bool,
+    last_refresh: Option<Instant>,
     san_err: Option<String>,
 }
 
@@ -287,9 +290,10 @@ fn main() {
     // ---- loading ----
     ui.on_load({
         let (st, tx, w, model) = (st.clone(), tx.clone(), ui.as_weak(), model.clone());
-        move |server| {
+        move |server, limit, all| {
             let ui = w.upgrade().unwrap();
             let server = server.trim().to_string();
+            let limit_n = if all { 0 } else { limit.trim().parse::<usize>().unwrap_or(0) };
             let mut s = st.borrow_mut();
             if server.is_empty() {
                 s.msg = "Select or enter the CA as server\\CA name".into();
@@ -300,6 +304,8 @@ fn main() {
                 return;
             }
             s.server = server.clone();
+            s.load_limit = limit_n;
+            s.dirty = false;
             s.started = Some(Instant::now());
             let store = &mut s.stores[tab];
             store.rows.clear();
@@ -314,7 +320,7 @@ fn main() {
             model.n.reset();
             let (tx, kind) = (tx.clone(), if tab == 0 { Kind::Issued } else { Kind::Revoked });
             std::thread::spawn(move || {
-                let r = ca::load(&server, kind, |rows| {
+                let r = ca::load(&server, kind, limit_n, |rows| {
                     let _ = tx.send(Msg::Batch(tab, rows));
                 });
                 let _ = tx.send(Msg::Done(tab, r));
@@ -357,7 +363,7 @@ fn main() {
             let server = s.server.clone();
             drop(s);
             let ids = std::sync::Arc::new(ids);
-            for k in 0..n {
+            for k in (0..n).rev() {
                 let (a, b) = ((lo + k * chunk) as i32, (hi.min(lo + (k + 1) * chunk - 1)) as i32);
                 let (tx, server, ids) = (tx.clone(), server.clone(), ids.clone());
                 std::thread::spawn(move || {
@@ -604,7 +610,9 @@ fn main() {
                     let base = store.rows.len();
                     store.rows.extend(rows);
                     let before = store.view.len();
-                    if default_sort {
+                    if !default_sort {
+                        s.dirty = true; // re-sorted at most once per second while loading
+                    } else {
                         // server order == default sort: append without re-sorting
                         for i in base..store.rows.len() {
                             if matches(&store.rows[i], &f, &cf) {
@@ -621,8 +629,17 @@ fn main() {
                 }
                 Msg::Done(t, res) => {
                     s.stores[t].loading = false;
+                    s.dirty = false;
                     s.msg = match res {
-                        Ok(()) => format!("Loaded {} rows in {}", s.stores[t].rows.len(), dur(el)),
+                        Ok(()) => {
+                            let n = s.stores[t].rows.len();
+                            let lim = s.load_limit;
+                            if lim > 0 && n >= lim {
+                                format!("Loaded the newest {n} rows in {} – press \"Load all\" for the rest", dur(el))
+                            } else {
+                                format!("Loaded {n} rows in {}", dur(el))
+                            }
+                        }
                         Err(e) => format!("Error: {e}"),
                     };
                     if t == s.tab {
@@ -691,6 +708,18 @@ fn main() {
                         }
                     }
                 }
+            }
+        }
+        {
+            let mut s = st2.borrow_mut();
+            let loading = s.stores.iter().any(|x| x.loading);
+            if s.dirty && loading && s.last_refresh.map_or(true, |t| t.elapsed() > Duration::from_millis(1000)) {
+                refresh(&mut s);
+                s.dirty = false;
+                s.last_refresh = Some(Instant::now());
+                drop(s);
+                model2.n.reset();
+                changed = true;
             }
         }
         if changed {

@@ -686,7 +686,6 @@ fn main() {
     });
 
     // Worker threads report through the channel; this timer applies results on the UI thread.
-    let txt = tx.clone();
     let timer = Timer::default();
     let (w, st2, model2) = (ui.as_weak(), st.clone(), model.clone());
     timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
@@ -743,13 +742,10 @@ fn main() {
                         }
                         Err(e) => format!("Error: {e}"),
                     };
-                    if t == 0 && ok && !s.sans_loading {
-                        // subject-less certificates (domain controllers): resolve names from SANs
-                        let st0 = &s.stores[0];
-                        let ids: HashSet<i64> =
-                            st0.rows.iter().filter(|r| r.c[5].is_empty()).map(|r| r.id).filter(|id| !s.san_loaded.contains(id)).collect();
-                        if !ids.is_empty() {
-                            start_san_scan(&ui, &mut s, &txt, ids, true);
+                    if t == 0 && ok {
+                        let n = s.stores[0].rows.iter().filter(|r| r.c[5].is_empty()).count();
+                        if n > 0 {
+                            s.msg.push_str(&format!(" · {n} certificates have no subject name (\"Load SANs\" fills Issued To)"));
                         }
                     }
                     if t == s.tab {

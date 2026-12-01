@@ -81,6 +81,7 @@ struct State {
     san_map: HashMap<i64, String>,
     san_loaded: HashSet<i64>,
     load_limit: usize,
+    rv_pending: Option<i64>,
     dirty: bool,
     last_refresh: Option<Instant>,
     san_err: Option<String>,
@@ -93,6 +94,7 @@ enum Msg {
     SanPart(Result<HashMap<i64, String>, String>),
     Cas(Result<Vec<String>, String>),
     Info(String),
+    Revoked(i64, Result<(), String>),
 }
 
 struct RowsModel {
@@ -610,6 +612,42 @@ fn main() {
         }
     });
 
+    // ---- revoke ----
+    ui.on_ask_revoke({
+        let (st, w) = (st.clone(), ui.as_weak());
+        move |i| {
+            let ui = w.upgrade().unwrap();
+            let mut s = st.borrow_mut();
+            if s.tab != 0 {
+                return;
+            }
+            let store = &s.stores[0];
+            let Some(r) = store.view.get(i.max(0) as usize).map(|&x| &store.rows[x]) else { return };
+            let text = format!("Request ID {}\n{}\nRequester: {}\nTemplate: {}\nValid until: {}", r.id, r.c[5], r.c[1], r.c[2], r.c[4]);
+            let id = r.id;
+            s.rv_pending = Some(id);
+            ui.set_rv_text(text.into());
+            ui.set_rv_reason(0);
+            ui.set_rv_open(true);
+        }
+    });
+    ui.on_do_revoke({
+        let (st, tx, w) = (st.clone(), tx.clone(), ui.as_weak());
+        move |reason| {
+            let ui = w.upgrade().unwrap();
+            let mut s = st.borrow_mut();
+            let Some(id) = s.rv_pending.take() else { return };
+            let server = s.server.clone();
+            s.msg = format!("Revoking certificate {id}…");
+            sync(&ui, &s);
+            drop(s);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::Revoked(id, ca::revoke(&server, id, reason.clamp(0, 6))));
+            });
+        }
+    });
+
     // ---- export ----
     ui.on_export_csv({
         let (st, w) = (st.clone(), ui.as_weak());
@@ -749,6 +787,19 @@ fn main() {
                     }
                 }
                 Msg::Info(m) => s.msg = m,
+                Msg::Revoked(id, res) => match res {
+                    Ok(()) => {
+                        s.stores[0].rows.retain(|r| r.id != id);
+                        s.san_loaded.remove(&id);
+                        s.msg = format!("Certificate {id} revoked. Reload the Revoked Certificates tab to see it.");
+                        if s.tab == 0 {
+                            refresh(&mut s);
+                            drop(s);
+                            model2.n.reset();
+                        }
+                    }
+                    Err(e) => s.msg = format!("Revoke failed: {e}"),
+                },
                 Msg::Cas(res) => {
                     if let Ok(v) = res {
                         if !v.is_empty() {

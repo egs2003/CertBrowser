@@ -106,26 +106,35 @@ component Field inherits VerticalLayout {
     }
 }
 
+component MenuEntry inherits Rectangle {
+    in property <string> text;
+    in property <bool> danger;
+    callback clicked;
+    height: 32px;
+    border-radius: 6px;
+    background: ta.has-hover ? Theme.hover : transparent;
+    ta := TouchArea { clicked => { root.clicked(); } }
+    Text {
+        x: 12px;
+        text: root.text;
+        font-size: 13px;
+        color: root.danger ? #dc2626 : Theme.text;
+        vertical-alignment: center;
+    }
+}
+
 component CertRow inherits Rectangle {
     in property <RowData> d;
     in property <int> idx;
     in property <bool> selected;
     in property <bool> hovered-row;
-    in property <bool> revoked-tab;
     in property <[length]> widths;
     callback clicked;
     callback activated;
     callback hovered;
-    callback open-cert;
+    callback context-menu(length, length);
     height: 28px;
     background: root.selected ? Theme.select : (root.hovered-row ? Theme.hover : (mod(root.idx, 2) == 0 ? Theme.surface : Theme.alt));
-    ctx := ContextMenuArea {
-        Menu {
-            MenuItem { title: "Open certificate"; activated => { root.clicked(); root.open-cert(); } }
-            if !root.revoked-tab: MenuSeparator { }
-            if !root.revoked-tab: MenuItem { title: "Revoke certificate… (coming soon)"; enabled: false; }
-        }
-    }
     HorizontalLayout {
         padding-left: 10px;
         spacing: 8px;
@@ -151,7 +160,7 @@ component CertRow inherits Rectangle {
             if (e.kind == PointerEventKind.down) {
                 root.clicked();
                 if (e.button == PointerEventButton.right) {
-                    ctx.show({ x: self.mouse-x, y: self.mouse-y });
+                    root.context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                 }
             }
         }
@@ -188,6 +197,17 @@ export component MainWindow inherits Window {
     in-out property <int> sel-row: -1;
     in-out property <int> hover-row: -1;
 
+    // row context menu (drawn inside the window, never blocks the event loop)
+    in-out property <bool> menu-open: false;
+    in-out property <int> menu-row: -1;
+    in-out property <length> menu-x;
+    in-out property <length> menu-y;
+
+    // revoke dialog
+    in-out property <bool> rv-open: false;
+    in property <string> rv-text;
+    in-out property <int> rv-reason: 0;
+
     // column filter panel
     in property <int> fp-col: -1;
     in property <string> fp-title;
@@ -210,6 +230,8 @@ export component MainWindow inherits Window {
     callback filters-changed(string, string, string);
     callback open-filter(int);
     callback clear-filters();
+    callback ask-revoke(int);
+    callback do-revoke(int);
     callback close-filter();
     callback fp-changed();
     callback fp-search();
@@ -332,12 +354,16 @@ export component MainWindow inherits Window {
                             idx: i;
                             widths: root.widths;
                             selected: root.sel-row == i;
-                            revoked-tab: root.tab == 1;
                             hovered-row: root.hover-row == i;
                             hovered => { root.hover-row = i; }
                             clicked => { root.sel-row = i; }
                             activated => { root.open-cert(i); }
-                            open-cert => { root.sel-row = i; root.open-cert(i); }
+                            context-menu(x, y) => {
+                                root.menu-row = i;
+                                root.menu-x = x;
+                                root.menu-y = y;
+                                root.menu-open = true;
+                            }
                         }
                     }
                 }
@@ -353,6 +379,65 @@ export component MainWindow inherits Window {
                 progress: root.progress;
             }
             Text { text: root.status; font-size: 12px; color: Theme.muted; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+        }
+    }
+
+    if root.menu-open: Rectangle {
+        width: root.width;
+        height: root.height;
+        TouchArea { pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.menu-open = false; } } }
+        Rectangle {
+            x: min(root.menu-x, root.width - 250px);
+            y: min(root.menu-y, root.height - 100px);
+            width: 240px;
+            height: root.tab == 0 ? 80px : 44px;
+            background: Theme.surface;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 18px;
+            drop-shadow-color: #00000030;
+            drop-shadow-offset-y: 4px;
+            VerticalLayout {
+                padding: 6px;
+                spacing: 2px;
+                MenuEntry { text: "Open certificate"; clicked => { root.menu-open = false; root.open-cert(root.menu-row); } }
+                if root.tab == 0: MenuEntry { text: "Revoke certificate…"; danger: true; clicked => { root.menu-open = false; root.ask-revoke(root.menu-row); } }
+            }
+        }
+    }
+
+    if root.rv-open: Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #00000050;
+        TouchArea { }
+        Rectangle {
+            x: (root.width - 440px) / 2;
+            y: max(40px, (root.height - 300px) / 3);
+            width: 440px;
+            height: 300px;
+            background: Theme.surface;
+            border-radius: 12px;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                Text { text: "Revoke certificate"; font-size: 17px; font-weight: 800; color: Theme.text; }
+                Text { text: root.rv-text; font-size: 12px; color: Theme.text; wrap: word-wrap; }
+                Text { text: "Reason"; font-size: 11px; color: Theme.muted; }
+                ComboBox {
+                    model: ["Unspecified", "Key compromise", "CA compromise", "Affiliation changed", "Superseded", "Cessation of operation", "Certificate hold"];
+                    current-index <=> root.rv-reason;
+                }
+                Text { text: "Revocation cannot be undone, except for reason \"Certificate hold\"."; font-size: 11px; color: Theme.muted; wrap: word-wrap; }
+                Rectangle { }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { }
+                    Button { text: "Cancel"; clicked => { root.rv-open = false; } }
+                    Button { text: "Revoke"; primary: true; clicked => { root.rv-open = false; root.do-revoke(root.rv-reason); } }
+                }
+            }
         }
     }
 

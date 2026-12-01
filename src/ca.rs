@@ -409,8 +409,8 @@ mod imp {
             let mut r = Row::default();
             let mut t: [String; 14] = Default::default();
             for (_, slot, ty) in &cols {
-                if *slot == 13 {
-                    continue;
+                if *slot >= 10 {
+                    continue; // lazy helper columns, read below only when needed
                 }
                 if next_col(&cv)? < 0 {
                     break;
@@ -436,11 +436,21 @@ mod imp {
                 }
                 t[*slot] = s;
             }
-            // "Issued To" like the Windows certificate dialog: CN, else OU, else O, else full DN
-            let mut issued_to = [9, 11, 12, 10].iter().map(|&i| t[i].clone()).find(|x| !x.is_empty()).unwrap_or_default();
-            if issued_to.is_empty() && cols.iter().any(|c| c.1 == 13) {
-                // empty subject (e.g. domain controller certs): Windows shows the SAN DNS name
-                if next_col(&cv)? >= 0 {
+            // "Issued To" like the Windows certificate dialog: CN, else OU, else O, else DN, else
+            // (empty subject, e.g. domain controllers) the SAN DNS name. Only rows without a CN
+            // pay for the extra round trips.
+            let mut issued_to = std::mem::take(&mut t[9]);
+            if issued_to.is_empty() {
+                for (_, slot, _) in cols.iter().filter(|c| (10..13).contains(&c.1)) {
+                    if next_col(&cv)? < 0 {
+                        break;
+                    }
+                    if let Val::S(x) = val(&cv, 0) {
+                        t[*slot] = x;
+                    }
+                }
+                issued_to = [11, 12, 10].iter().map(|&i| t[i].clone()).find(|x| !x.is_empty()).unwrap_or_default();
+                if issued_to.is_empty() && cols.iter().any(|c| c.1 == 13) && next_col(&cv)? >= 0 {
                     if let Val::S(b) = val(&cv, 1) {
                         let san = san_from_cert(&b64(&b));
                         if !san.is_empty() {
@@ -520,6 +530,37 @@ mod imp {
         Ok(())
     }
 
+    fn serial_of(server: &str, id: i64) -> Result<String, String> {
+        let (_c, v) = open(server)?;
+        let rid = idx(&v, &["RequestID"]).ok_or("RequestID column not found")?;
+        let sn = idx(&v, &["SerialNumber"]).ok_or("SerialNumber column not found")?;
+        unsafe {
+            v.SetResultColumnCount(1).map_err(es)?;
+            v.SetResultColumn(sn).map_err(es)?;
+        }
+        restrict(&v, rid, SEEK_EQ, 0, vi(id as i32))?;
+        let rows = unsafe { v.OpenView().map_err(es)? };
+        if next_row(&rows)? < 0 {
+            return Err("Certificate not found".into());
+        }
+        let cv = unsafe { rows.EnumCertViewColumn().map_err(es)? };
+        next_col(&cv)?;
+        match val(&cv, 0) {
+            Val::S(x) => Ok(x.split_whitespace().collect()),
+            _ => Err("Serial number not available".into()),
+        }
+    }
+
+    /// Revokes the certificate of request `id` now. `reason`: 0..=6 (CRL reason code).
+    pub fn revoke(server: &str, id: i64, reason: i32) -> Result<(), String> {
+        let _com = com_init()?;
+        let serial = serial_of(server, id)?;
+        unsafe {
+            let a: ICertAdmin2 = CoCreateInstance(&CCertAdmin, None, CLSCTX_INPROC_SERVER).map_err(es)?;
+            a.RevokeCertificate(&BSTR::from(server), &BSTR::from(serial.as_str()), reason, 0.0).map_err(es)
+        }
+    }
+
     /// Raw DER of one certificate.
     pub fn fetch_cert(server: &str, id: i64) -> Result<Vec<u8>, String> {
         let _com = com_init()?;
@@ -545,7 +586,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{fetch_cert, list_cas, load, load_sans};
+pub use imp::{fetch_cert, list_cas, load, load_sans, revoke};
 
 #[cfg(not(windows))]
 pub fn load(_: &str, _: Kind, _: usize, _: impl FnMut(Vec<Row>)) -> Result<(), String> {
@@ -557,6 +598,10 @@ pub fn list_cas() -> Result<Vec<String>, String> {
 }
 #[cfg(not(windows))]
 pub fn load_sans(_: &str, _: &[(i32, i32)], _: &std::collections::HashSet<i64>, _: impl FnMut(usize)) -> Result<HashMap<i64, String>, String> {
+    Err("Windows only".into())
+}
+#[cfg(not(windows))]
+pub fn revoke(_: &str, _: i64, _: i32) -> Result<(), String> {
     Err("Windows only".into())
 }
 #[cfg(not(windows))]

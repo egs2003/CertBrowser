@@ -102,7 +102,17 @@ fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn first_name(san: &str) -> String {
+fn name_from_dn(dn: &str) -> String {
+    let parts: Vec<&str> = dn.split([',', '\n']).map(|x| x.trim()).collect();
+    for key in ["CN=", "OU=", "O="] {
+        if let Some(v) = parts.iter().find_map(|x| x.strip_prefix(key)) {
+            return v.to_string();
+        }
+    }
+    dn.trim().to_string()
+}
+
+pub fn first_name(san: &str) -> String {
     let mut it = san.split(", ");
     let first = it.next().unwrap_or("");
     let dns = san.split(", ").find_map(|x| x.strip_prefix("DNS:"));
@@ -362,9 +372,9 @@ mod imp {
                 (&[], Ty::Str),
                 (&["CommonName"], Ty::Str),
                 (&["DistinguishedName"], Ty::Str),
-                (&["OrgUnit"], Ty::Str),
-                (&["Organization"], Ty::Str),
-                (&["RawCertificate"], Ty::Str), // read lazily, only for rows without any subject name
+                (&[], Ty::Str),
+                (&[], Ty::Str),
+                (&[], Ty::Str),
             ],
             Kind::Revoked => [
                 (&["RequestID"], Ty::Int),
@@ -378,9 +388,9 @@ mod imp {
                 (&["Request.RevokedReason"], Ty::Reason),
                 (&["CommonName"], Ty::Str),
                 (&["DistinguishedName"], Ty::Str),
-                (&["OrgUnit"], Ty::Str),
-                (&["Organization"], Ty::Str),
-                (&["RawCertificate"], Ty::Str),
+                (&[], Ty::Str),
+                (&[], Ty::Str),
+                (&[], Ty::Str),
             ],
         };
         let cols: Vec<(i32, usize, Ty)> =
@@ -436,31 +446,12 @@ mod imp {
                 }
                 t[*slot] = s;
             }
-            // "Issued To" like the Windows certificate dialog: CN, else OU, else O, else DN, else
-            // (empty subject, e.g. domain controllers) the SAN DNS name. Only rows without a CN
-            // pay for the extra round trips.
+            // "Issued To": CN; if empty, OU/O/DN from the subject (read only for such rows).
+            // Subject-less certs (e.g. domain controllers) are completed later from the SAN scan.
             let mut issued_to = std::mem::take(&mut t[9]);
-            if issued_to.is_empty() {
-                for (_, slot, _) in cols.iter().filter(|c| (10..13).contains(&c.1)) {
-                    if next_col(&cv)? < 0 {
-                        break;
-                    }
-                    if let Val::S(x) = val(&cv, 0) {
-                        t[*slot] = x;
-                    }
-                }
-                issued_to = [11, 12, 10].iter().map(|&i| t[i].clone()).find(|x| !x.is_empty()).unwrap_or_default();
-                if issued_to.is_empty() && cols.iter().any(|c| c.1 == 13) && next_col(&cv)? >= 0 {
-                    if let Val::S(b) = val(&cv, 1) {
-                        let san = san_from_cert(&b64(&b));
-                        if !san.is_empty() {
-                            issued_to = first_name(&san);
-                            if kind == Kind::Issued {
-                                t[7] = san;
-                                r.san = true;
-                            }
-                        }
-                    }
+            if issued_to.is_empty() && cols.iter().any(|c| c.1 == 10) && next_col(&cv)? >= 0 {
+                if let Val::S(x) = val(&cv, 0) {
+                    issued_to = name_from_dn(&x);
                 }
             }
             for i in 0..9 {

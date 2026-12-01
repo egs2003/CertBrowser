@@ -242,6 +242,69 @@ fn csv(c: &str) -> String {
     if c.contains([';', '"', '\n', '\r']) { format!("\"{}\"", c.replace('"', "\"\"")) } else { c.to_string() }
 }
 
+/// Starts the parallel SAN scan for `ids` (issued tab): ids -> RequestID ranges (close ids are
+/// merged), split into pieces, newest first, distributed over up to 8 connections.
+fn start_san_scan(ui: &MainWindow, s: &mut State, tx: &mpsc::Sender<Msg>, ids: HashSet<i64>, auto: bool) {
+    let mut v: Vec<i64> = ids.iter().copied().collect();
+    v.sort_unstable();
+    let build = |g: i64| {
+        let (mut r, mut a, mut p) = (vec![], v[0], v[0]);
+        for &x in &v[1..] {
+            if x - p > g {
+                r.push((a, p));
+                a = x;
+            }
+            p = x;
+        }
+        r.push((a, p));
+        r
+    };
+    let mut ranges = build(10);
+    for g in [50, 250, 1000, 5000, 20000, 100000] {
+        if ranges.len() <= 300 {
+            break;
+        }
+        ranges = build(g);
+    }
+    let mut pieces = vec![];
+    for (a, b) in ranges {
+        let mut x = a;
+        while x <= b {
+            let e = (x + 4999).min(b);
+            pieces.push((x, e));
+            x = e + 1;
+        }
+    }
+    pieces.sort_by(|a, b| b.0.cmp(&a.0));
+    let n = pieces.len().clamp(1, 8);
+    let mut per: Vec<Vec<(i32, i32)>> = vec![vec![]; n];
+    for (i, p) in pieces.iter().enumerate() {
+        per[i % n].push((p.0 as i32, p.1 as i32));
+    }
+    s.sans_loading = true;
+    s.sans_pending = n;
+    s.sans_done = 0;
+    s.sans_total = ids.len();
+    s.san_map.clear();
+    s.san_err = None;
+    s.progress = 0.0;
+    s.started = Some(Instant::now());
+    let what = if auto { "Resolving names (subject-less certificates)" } else { "Reading SANs" };
+    s.msg = format!("{what} of {} certificates with {n} parallel connections…", ids.len());
+    sync(ui, s);
+    let (server, ids) = (s.server.clone(), std::sync::Arc::new(ids));
+    for ranges in per {
+        let (tx, server, ids) = (tx.clone(), server.clone(), ids.clone());
+        std::thread::spawn(move || {
+            let txp = tx.clone();
+            let r = ca::load_sans(&server, &ranges, &ids, |d| {
+                let _ = txp.send(Msg::SanProgress(d));
+            });
+            let _ = tx.send(Msg::SanPart(r));
+        });
+    }
+}
+
 fn main() {
     let ui = MainWindow::new().unwrap();
     ui.set_build(env!("BUILD_ID").into());
@@ -353,66 +416,7 @@ fn main() {
                 s.msg = "SANs are already loaded for all shown certificates".into();
                 return sync(&ui, &s);
             }
-            // Wanted ids -> RequestID ranges (close ids are merged), split into pieces, newest first.
-            let mut v: Vec<i64> = ids.iter().copied().collect();
-            v.sort_unstable();
-            let build = |g: i64| {
-                let (mut r, mut a, mut p) = (vec![], v[0], v[0]);
-                for &x in &v[1..] {
-                    if x - p > g {
-                        r.push((a, p));
-                        a = x;
-                    }
-                    p = x;
-                }
-                r.push((a, p));
-                r
-            };
-            let mut ranges = build(10);
-            for g in [50, 250, 1000, 5000, 20000, 100000] {
-                if ranges.len() <= 300 {
-                    break;
-                }
-                ranges = build(g);
-            }
-            let mut pieces = vec![];
-            for (a, b) in ranges {
-                let mut x = a;
-                while x <= b {
-                    let e = (x + 4999).min(b);
-                    pieces.push((x, e));
-                    x = e + 1;
-                }
-            }
-            pieces.sort_by(|a, b| b.0.cmp(&a.0));
-            let n = pieces.len().clamp(1, 8);
-            let mut per: Vec<Vec<(i32, i32)>> = vec![vec![]; n];
-            for (i, p) in pieces.iter().enumerate() {
-                per[i % n].push((p.0 as i32, p.1 as i32));
-            }
-            s.sans_loading = true;
-            s.sans_pending = n;
-            s.sans_done = 0;
-            s.sans_total = ids.len();
-            s.san_map.clear();
-            s.san_err = None;
-            s.progress = 0.0;
-            s.started = Some(Instant::now());
-            s.msg = format!("Reading SANs of {} certificates with {n} parallel connections…", ids.len());
-            sync(&ui, &s);
-            let server = s.server.clone();
-            drop(s);
-            let ids = std::sync::Arc::new(ids);
-            for ranges in per {
-                let (tx, server, ids) = (tx.clone(), server.clone(), ids.clone());
-                std::thread::spawn(move || {
-                    let txp = tx.clone();
-                    let r = ca::load_sans(&server, &ranges, &ids, |d| {
-                        let _ = txp.send(Msg::SanProgress(d));
-                    });
-                    let _ = tx.send(Msg::SanPart(r));
-                });
-            }
+            start_san_scan(&ui, &mut s, &tx, ids, false);
         }
     });
 
@@ -682,6 +686,7 @@ fn main() {
     });
 
     // Worker threads report through the channel; this timer applies results on the UI thread.
+    let txt = tx.clone();
     let timer = Timer::default();
     let (w, st2, model2) = (ui.as_weak(), st.clone(), model.clone());
     timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
@@ -723,6 +728,7 @@ fn main() {
                     }
                 }
                 Msg::Done(t, res) => {
+                    let ok = res.is_ok();
                     s.stores[t].loading = false;
                     s.dirty = false;
                     s.msg = match res {
@@ -737,6 +743,15 @@ fn main() {
                         }
                         Err(e) => format!("Error: {e}"),
                     };
+                    if t == 0 && ok && !s.sans_loading {
+                        // subject-less certificates (domain controllers): resolve names from SANs
+                        let st0 = &s.stores[0];
+                        let ids: HashSet<i64> =
+                            st0.rows.iter().filter(|r| r.c[5].is_empty()).map(|r| r.id).filter(|id| !s.san_loaded.contains(id)).collect();
+                        if !ids.is_empty() {
+                            start_san_scan(&ui, &mut s, &txt, ids, true);
+                        }
+                    }
                     if t == s.tab {
                         refresh(&mut s);
                         drop(s);
@@ -773,6 +788,9 @@ fn main() {
                             for r in s.stores[0].rows.iter_mut() {
                                 if let Some(x) = map.get(&r.id) {
                                     r.c[7] = x.clone();
+                                    if r.c[5].is_empty() && !x.is_empty() {
+                                        r.c[5] = ca::first_name(x);
+                                    }
                                 }
                             }
                             let found = map.values().filter(|x| !x.is_empty()).count();
